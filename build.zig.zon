@@ -1,6 +1,6 @@
 .{
     .name = .z_runtime,
-    .version = "0.1.0",
+    .version = "0.2.0",
     .fingerprint = 0x47486f8aadce007b,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{},
@@ -9,6 +9,7 @@
         "build.zig.zon",
         "include",
         "src",
+        "tests",
         "README.md",
     },
 }
