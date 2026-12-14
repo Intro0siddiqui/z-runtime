@@ -44,6 +44,7 @@ pub const sleepNs = clock.sleepNs;
 // Comptime memory-safety & ABI verification across the entire public surface.
 comptime {
     _ = c_abi;
+    safety.verifyModule("c_abi", c_abi);
     safety.assertPod(EventMask);
     safety.assertFfiSize(EventMask, 4);
     safety.assertPod(ReadyEvent);

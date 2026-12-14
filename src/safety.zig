@@ -454,6 +454,46 @@ pub fn verifyBackend(
     }
 }
 
+/// Rule 6b: Inspects every public declaration of `Mod` at comptime and verifies
+/// that no public function parameter, return type, or exported type leaks a raw
+/// C pointer (`[*c]T`).
+pub fn verifyModule(comptime module_name: []const u8, comptime Mod: type) void {
+    comptime {
+        for (@typeInfo(Mod).@"struct".decls) |decl| {
+            const field_val = @field(Mod, decl.name);
+            const FieldT = @TypeOf(field_val);
+            if (@typeInfo(FieldT) == .@"fn") {
+                const fn_info = @typeInfo(FieldT).@"fn";
+                if (fn_info.return_type) |ret_t| {
+                    if (containsCPointer(ret_t)) {
+                        @compileError(std.fmt.comptimePrint(
+                            "z-runtime safety [Rule 6 - NoCPointerLeak] failed: '{s}.{s}' returns raw C pointer type '{s}'",
+                            .{ module_name, decl.name, @typeName(ret_t) },
+                        ));
+                    }
+                }
+                for (fn_info.params) |param| {
+                    if (param.type) |param_t| {
+                        if (containsCPointer(param_t)) {
+                            @compileError(std.fmt.comptimePrint(
+                                "z-runtime safety [Rule 6 - NoCPointerLeak] failed: '{s}.{s}' accepts raw C pointer type '{s}'",
+                                .{ module_name, decl.name, @typeName(param_t) },
+                            ));
+                        }
+                    }
+                }
+            } else if (FieldT == type) {
+                if (containsCPointer(field_val)) {
+                    @compileError(std.fmt.comptimePrint(
+                        "z-runtime safety [Rule 6 - NoCPointerLeak] failed: '{s}.{s}' type contains raw C pointer",
+                        .{ module_name, decl.name },
+                    ));
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Rule 7: Page Alignment & Size Guards
 // ============================================================================
