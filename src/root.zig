@@ -4,7 +4,7 @@
 pub const safety = @import("safety.zig");
 pub const types = @import("types.zig");
 
-// Core event loop, timer queue, and C ABI (preserved for backwards compatibility).
+// Core event loop, timer queue, and C ABI (lazy decl; exported via src/c_abi_root.zig).
 pub const clock = @import("clock.zig");
 pub const timer = @import("timer.zig");
 pub const loop = @import("loop.zig");
@@ -46,15 +46,15 @@ pub const PipePollResult = types.PipePollResult;
 pub const nowNs = clock.nowNs;
 pub const sleepNs = clock.sleepNs;
 
-// Comptime memory-safety & ABI verification across the entire public surface.
+// Comptime memory-safety & ABI verification across the Zig module surface.
+// Note: `c_abi` is intentionally excluded here and verified/exported in `src/c_abi_root.zig`
+// so Zig consumers importing `"z-runtime"` do not emit duplicate `zrt_*`/`zr_*` symbols.
 comptime {
-    _ = c_abi;
     safety.verifyModule("safety", safety);
     safety.verifyModule("types", types);
     safety.verifyModule("clock", clock);
     safety.verifyModule("timer", timer);
     safety.verifyModule("loop", loop);
-    safety.verifyModule("c_abi", c_abi);
     safety.verifyModule("time", time);
     safety.verifyModule("fs", fs);
     safety.verifyModule("dynlib", dynlib);
@@ -79,7 +79,6 @@ test {
     _ = clock;
     _ = timer;
     _ = loop;
-    _ = c_abi;
     _ = time;
     _ = fs;
     _ = dynlib;

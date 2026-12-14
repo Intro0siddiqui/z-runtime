@@ -13,10 +13,18 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
+    const c_abi_mod = b.createModule(.{
+        .root_source_file = b.path("src/c_abi_root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .pic = true,
+        .link_libc = true,
+    });
+
     const static_lib = b.addLibrary(.{
         .linkage = .static,
         .name = "z_runtime",
-        .root_module = mod,
+        .root_module = c_abi_mod,
     });
     static_lib.installHeader(b.path("include/z_runtime.h"), "z_runtime.h");
     b.installArtifact(static_lib);
@@ -27,7 +35,7 @@ pub fn build(b: *std.Build) void {
             .linkage = .dynamic,
             .name = if (is_windows) "z_runtime_shared" else "z_runtime",
             .root_module = b.createModule(.{
-                .root_source_file = b.path("src/root.zig"),
+                .root_source_file = b.path("src/c_abi_root.zig"),
                 .target = target,
                 .optimize = optimize,
                 .pic = true,
@@ -40,6 +48,15 @@ pub fn build(b: *std.Build) void {
     const unit_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+
+    const c_abi_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_abi_root.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -59,10 +76,12 @@ pub fn build(b: *std.Build) void {
     });
 
     const run_unit_tests = b.addRunArtifact(unit_tests);
+    const run_c_abi_tests = b.addRunArtifact(c_abi_tests);
     const run_integration_tests = b.addRunArtifact(integration_tests);
 
     const test_step = b.step("test", "Run z-runtime unit and contract tests");
     test_step.dependOn(&run_unit_tests.step);
+    test_step.dependOn(&run_c_abi_tests.step);
     test_step.dependOn(&run_integration_tests.step);
 
     // Standalone C11 smoke test compiled against include/z_runtime.h and libz_runtime.

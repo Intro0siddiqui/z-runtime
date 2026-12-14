@@ -541,24 +541,27 @@ pub export fn zrt_mem_protect(
     len: usize,
     prot_flags: u32,
 ) callconv(.c) i32 {
-    const p = ptr orelse return @intFromEnum(ZrtStatus.invalid_arg);
-    if (len == 0) return @intFromEnum(ZrtStatus.invalid_arg);
     const valid_mask = ZRT_PROT_READ | ZRT_PROT_WRITE | ZRT_PROT_EXEC;
     if ((prot_flags & ~valid_mask) != 0) return @intFromEnum(ZrtStatus.invalid_arg);
+    if (len == 0) return @intFromEnum(ZrtStatus.ok);
+    const p = ptr orelse return @intFromEnum(ZrtStatus.invalid_arg);
 
     const addr = @intFromPtr(p);
-    const page_sz = mem_mod.pageSize();
-    if (addr % 4096 != 0 or addr % page_sz != 0) {
+    const page_sz = @max(mem_mod.pageSize(), 4096);
+    const offset = addr % page_sz;
+    const aligned_addr = addr - offset;
+    if (aligned_addr == 0 or aligned_addr % 4096 != 0) {
         return @intFromEnum(ZrtStatus.invalid_arg);
     }
+    const aligned_len = std.math.add(usize, len, offset) catch return @intFromEnum(ZrtStatus.invalid_arg);
 
-    const aligned_ptr: [*]align(4096) u8 = @ptrCast(@alignCast(p));
+    const aligned_ptr: [*]align(4096) u8 = @ptrFromInt(aligned_addr);
     const prot: types.Protection = .{
         .read = (prot_flags & ZRT_PROT_READ) != 0,
         .write = (prot_flags & ZRT_PROT_WRITE) != 0,
         .exec = (prot_flags & ZRT_PROT_EXEC) != 0,
     };
-    mem_mod.protect(aligned_ptr, len, prot) catch |err| return mapError(err);
+    mem_mod.protect(aligned_ptr, aligned_len, prot) catch |err| return mapError(err);
     return @intFromEnum(ZrtStatus.ok);
 }
 
@@ -983,10 +986,11 @@ test "C ABI: version, null-pointer safety, and invalid args" {
     try std.testing.expectEqual(@as(?*anyopaque, null), zrt_dynlib_lookup(null, null, 0));
     try std.testing.expectEqual(@as(?*anyopaque, null), zrt_dynlib_lookup_global(null, 0));
 
-    // Mem invalid args
+    // Mem invalid args & zero-length no-op
     try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_mem_protect(null, 4096, ZRT_PROT_READ));
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_mem_protect(null, 0, ZRT_PROT_READ));
     var unaligned_byte: u8 = 0;
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_mem_protect(@ptrCast(&unaligned_byte), 0, ZRT_PROT_READ));
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_mem_protect(@ptrCast(&unaligned_byte), 0, ZRT_PROT_READ));
     try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_mem_protect(@ptrCast(&unaligned_byte), 4096, 0xFF));
 
     // Fs invalid args & bad handles
@@ -1168,10 +1172,14 @@ test "C ABI: time, mem, dynlib global lookup, input, font_cache, log" {
     try std.testing.expect(zrt_process_tid() > 0);
     try std.testing.expect(zrt_mem_page_size() >= 4096);
 
-    const page = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(4096), 4096);
-    defer std.heap.page_allocator.free(page);
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_mem_protect(@ptrCast(page.ptr), 4096, ZRT_PROT_READ));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_mem_protect(@ptrCast(page.ptr), 4096, ZRT_PROT_READ | ZRT_PROT_WRITE));
+    const page_sz = zrt_mem_page_size();
+    const pages = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(4096), page_sz * 2);
+    defer std.heap.page_allocator.free(pages);
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_mem_protect(@ptrCast(pages.ptr), page_sz, ZRT_PROT_READ));
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_mem_protect(@ptrCast(pages.ptr), page_sz, ZRT_PROT_READ | ZRT_PROT_WRITE));
+    // Unaligned pointer crossing into second page rounds down to page boundary and covers [aligned_start, ptr + len)
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_mem_protect(@ptrCast(pages.ptr + 137), page_sz, ZRT_PROT_READ));
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_mem_protect(@ptrCast(pages.ptr + 137), page_sz, ZRT_PROT_READ | ZRT_PROT_WRITE));
 
     if (builtin.os.tag == .linux) {
         const sym = "malloc";

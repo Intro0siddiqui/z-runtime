@@ -222,8 +222,10 @@ ZRT_API void *zrt_dynlib_lookup_global(const char *sym_ptr, size_t sym_len);
 ZRT_API size_t zrt_mem_page_size(void);
 
 /*
- * Updates memory protection on `[ptr, ptr + len)`.
- * `ptr` must be non-NULL and page-aligned; `len` must be > 0;
+ * Updates memory protection covering `[ptr, ptr + len)`.
+ * If `len == 0`, returns `ZRT_OK` as a no-op (after validating `prot_flags`).
+ * If `ptr` is not page-aligned, it is rounded down to the page boundary and
+ * `len` is expanded to cover `[aligned_start, ptr + len)`.
  * `prot_flags` must be a bitmask of `ZrtProtFlags`.
  */
 ZRT_API int32_t zrt_mem_protect(void *ptr, size_t len, uint32_t prot_flags);
