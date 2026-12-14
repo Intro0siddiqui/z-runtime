@@ -29,6 +29,7 @@ const signal_mod = @import("signal.zig");
 const input_mod = @import("input.zig");
 const font_cache_mod = @import("font_cache.zig");
 const log_mod = @import("log.zig");
+const dialog_mod = @import("dialog.zig");
 
 // ============================================================================
 // ABI Version, Status Codes, Protection Flags, and FFI Types
@@ -66,6 +67,20 @@ pub const ZrtFileStat = extern struct {
     _reserved: [5]u8 = .{ 0, 0, 0, 0, 0 },
 };
 
+pub const ZRT_EXIT_EXITED: u8 = 0;
+pub const ZRT_EXIT_SIGNALED: u8 = 1;
+pub const ZRT_EXIT_UNKNOWN: u8 = 2;
+
+pub const ZRT_PIPE_PENDING: u8 = 0;
+pub const ZRT_PIPE_READY: u8 = 1;
+pub const ZRT_PIPE_EOF: u8 = 2;
+
+pub const ZrtExitStatus = extern struct {
+    kind: u8 = 0,
+    _pad: [3]u8 = .{ 0, 0, 0 },
+    code: i32 = 0,
+};
+
 // Backwards-compatible event loop C-ABI types.
 pub const ZrLoop = opaque {};
 pub const ZrReadyEvent = loop_mod.ReadyEvent;
@@ -76,6 +91,8 @@ comptime {
     safety.assertFfiSize(ZrtStatus, 4);
     safety.assertPod(ZrtFileStat);
     safety.assertFfiSize(ZrtFileStat, 16);
+    safety.assertPod(ZrtExitStatus);
+    safety.assertFfiSize(ZrtExitStatus, 8);
 }
 
 // ============================================================================
@@ -138,6 +155,9 @@ fn mapError(err: anyerror) i32 {
     const status: ZrtStatus = switch (err) {
         error.InvalidArgument,
         error.InvalidInput,
+        error.InvalidUri,
+        error.InvalidPercentEncoding,
+        error.EmbeddedNul,
         error.InvalidKey,
         error.InvalidValue,
         error.InvalidPath,
@@ -251,6 +271,67 @@ pub export fn zrt_process_write_stderr(ptr: ?[*]const u8, len: usize) callconv(.
     const bytes = optionalSlice(ptr, len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
     if (bytes.len == 0) return @intFromEnum(ZrtStatus.ok);
     process_mod.writeStderr(bytes) catch |err| return mapError(err);
+    return @intFromEnum(ZrtStatus.ok);
+}
+
+pub export fn zrt_process_poll_read_pipe(
+    raw_handle: i64,
+    out_buf: ?[*]u8,
+    out_cap: usize,
+    timeout_ms: i32,
+    out_state: ?*u8,
+    out_read: ?*usize,
+) callconv(.c) i32 {
+    const state_ptr = out_state orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const read_ptr = out_read orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    state_ptr.* = ZRT_PIPE_PENDING;
+    read_ptr.* = 0;
+
+    if (timeout_ms < 0 or out_cap == 0) return @intFromEnum(ZrtStatus.invalid_arg);
+    const buf = out_buf orelse return @intFromEnum(ZrtStatus.invalid_arg);
+
+    const res = process_mod.pollReadPipe(raw_handle, buf[0..out_cap], timeout_ms) catch |err| return mapError(err);
+    state_ptr.* = @intFromEnum(res.state);
+    read_ptr.* = res.bytes_read;
+    return @intFromEnum(ZrtStatus.ok);
+}
+
+pub export fn zrt_process_poll_exit_pipe(
+    raw_handle: i64,
+    timeout_ms: i32,
+    out_ready: ?*bool,
+    out_status: ?*ZrtExitStatus,
+) callconv(.c) i32 {
+    const ready_ptr = out_ready orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const status_ptr = out_status orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    ready_ptr.* = false;
+    status_ptr.* = .{};
+
+    if (timeout_ms < 0) return @intFromEnum(ZrtStatus.invalid_arg);
+
+    const maybe_status = process_mod.pollChildExitPipe(raw_handle, timeout_ms) catch |err| return mapError(err);
+    if (maybe_status) |st| {
+        ready_ptr.* = true;
+        status_ptr.* = .{
+            .kind = @intFromEnum(st.kind),
+            ._pad = .{ 0, 0, 0 },
+            .code = st.code,
+        };
+    }
+    return @intFromEnum(ZrtStatus.ok);
+}
+
+pub export fn zrt_process_decode_wait_status(
+    raw_status: i32,
+    out_status: ?*ZrtExitStatus,
+) callconv(.c) i32 {
+    const status_ptr = out_status orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const decoded = types.ExitStatus.decodePosixWaitStatus(raw_status);
+    status_ptr.* = .{
+        .kind = @intFromEnum(decoded.kind),
+        ._pad = .{ 0, 0, 0 },
+        .code = decoded.code,
+    };
     return @intFromEnum(ZrtStatus.ok);
 }
 
@@ -702,6 +783,81 @@ pub export fn zrt_log_write(
 }
 
 // ============================================================================
+// Native File Picker Dialog & File URI Decoding
+// ============================================================================
+
+pub export fn zrt_dialog_decode_file_uri(
+    uri_ptr: ?[*]const u8,
+    uri_len: usize,
+    out_buf: ?[*]u8,
+    out_cap: usize,
+    out_len: ?*usize,
+) callconv(.c) i32 {
+    const uri = requiredSlice(uri_ptr, uri_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const decoded = dialog_mod.percentDecodeFileUri(c_alloc, uri) catch |err| return mapError(err);
+    defer c_alloc.free(decoded);
+    return writeOutString(decoded, out_buf, out_cap, out_len);
+}
+
+pub export fn zrt_dialog_open_file(
+    title_ptr: ?[*]const u8,
+    title_len: usize,
+    multiple: bool,
+    directory: bool,
+    out_buf: ?[*]u8,
+    out_cap: usize,
+    out_len: ?*usize,
+    out_cancelled: ?*bool,
+) callconv(.c) i32 {
+    const title_raw = optionalSlice(title_ptr, title_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const title = if (title_raw.len > 0) title_raw else "Open File";
+    if (out_cancelled) |c| c.* = false;
+    if (out_len) |l| l.* = 0;
+
+    var res = dialog_mod.openFile(c_alloc, .{
+        .title = title,
+        .multiple = multiple,
+        .directory = directory,
+    }) catch |err| return mapError(err);
+    defer res.deinit(c_alloc);
+
+    if (res.cancelled) {
+        if (out_cancelled) |c| c.* = true;
+        if (out_buf) |b| {
+            if (out_cap > 0) b[0] = 0;
+        }
+        return @intFromEnum(ZrtStatus.ok);
+    }
+
+    if (res.paths.len == 0) {
+        return writeOutString("", out_buf, out_cap, out_len);
+    }
+
+    var total_len: usize = 0;
+    for (res.paths, 0..) |p, idx| {
+        if (idx > 0) total_len += 1; // NUL separator between paths
+        total_len += p.len;
+    }
+
+    const joined = c_alloc.alloc(u8, total_len) catch return @intFromEnum(ZrtStatus.out_of_memory);
+    defer c_alloc.free(joined);
+
+    var pos: usize = 0;
+    for (res.paths, 0..) |p, idx| {
+        if (idx > 0) {
+            joined[pos] = 0;
+            pos += 1;
+        }
+        if (p.len > 0) {
+            @memcpy(joined[pos .. pos + p.len], p);
+            pos += p.len;
+        }
+    }
+
+    return writeOutString(joined, out_buf, out_cap, out_len);
+}
+
+// ============================================================================
 // Legacy Event Loop & Clock Exports (`zr_*`, preserved for backwards compat)
 // ============================================================================
 
@@ -1018,4 +1174,49 @@ test "C ABI: time, mem, dynlib global lookup, input, font_cache, log" {
     const msg = "smoke";
     zrt_log_write(0, tag.ptr, tag.len, msg.ptr, msg.len);
     zrt_log_write(99, null, 0, null, 0);
+}
+
+
+test "C ABI: process decode_wait_status, poll_read_pipe/poll_exit_pipe invalid args, dialog decode_file_uri" {
+    // decode_wait_status
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_decode_wait_status(0, null));
+    var st: ZrtExitStatus = .{};
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_process_decode_wait_status(42 << 8, &st));
+    try std.testing.expectEqual(ZRT_EXIT_EXITED, st.kind);
+    try std.testing.expectEqual(@as(i32, 42), st.code);
+
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_process_decode_wait_status(11, &st));
+    try std.testing.expectEqual(ZRT_EXIT_SIGNALED, st.kind);
+    try std.testing.expectEqual(@as(i32, 11), st.code);
+
+    // poll_read_pipe & poll_exit_pipe invalid arg / bad handle safety
+    var pstate: u8 = 0;
+    var pread: usize = 0;
+    var pbuf: [8]u8 = undefined;
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_poll_read_pipe(0, &pbuf, pbuf.len, 0, null, &pread));
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_poll_read_pipe(0, null, 8, 0, &pstate, &pread));
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_poll_read_pipe(0, &pbuf, 0, 0, &pstate, &pread));
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_poll_read_pipe(0, &pbuf, pbuf.len, -1, &pstate, &pread));
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.bad_handle), zrt_process_poll_read_pipe(-1, &pbuf, pbuf.len, 0, &pstate, &pread));
+
+    var ready: bool = false;
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_poll_exit_pipe(0, 0, null, &st));
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_poll_exit_pipe(0, 0, &ready, null));
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_poll_exit_pipe(0, -1, &ready, &st));
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.bad_handle), zrt_process_poll_exit_pipe(-1, 0, &ready, &st));
+
+    // dialog decode_file_uri
+    const uri = "file:///tmp/my%20file.txt";
+    var ulen: usize = 0;
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_dialog_decode_file_uri(null, 0, null, 0, null));
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.buffer_too_small), zrt_dialog_decode_file_uri(uri.ptr, uri.len, null, 0, &ulen));
+    try std.testing.expectEqual(@as(usize, 16), ulen);
+
+    var ubuf: [32]u8 = undefined;
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_dialog_decode_file_uri(uri.ptr, uri.len, &ubuf, ubuf.len, &ulen));
+    try std.testing.expectEqualStrings("/tmp/my file.txt", ubuf[0..ulen]);
+    try std.testing.expectEqual(@as(u8, 0), ubuf[ulen]);
+
+    const bad_uri = "file:///tmp/bad%00.txt";
+    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_dialog_decode_file_uri(bad_uri.ptr, bad_uri.len, &ubuf, ubuf.len, &ulen));
 }

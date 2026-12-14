@@ -1,8 +1,9 @@
-//! OS-agnostic process identity & raw stdio contract.
+//! OS-agnostic process identity, raw stdio, and exit-pipe polling contract.
 //! Dispatches at comptime to `src/os/{linux,macos,windows}/process.zig`.
 
 const builtin = @import("builtin");
 const safety = @import("safety.zig");
+const types = @import("types.zig");
 
 const os_impl = switch (builtin.os.tag) {
     .linux => @import("os/linux/process.zig"),
@@ -18,7 +19,10 @@ comptime {
         "uidOrUserTag",
         "writeStdout",
         "writeStderr",
+        "pollReadPipe",
+        "pollChildExitPipe",
     });
+    safety.verifyModule("process", @This());
 }
 
 /// Returns the current process ID.
@@ -45,4 +49,16 @@ pub fn writeStdout(bytes: []const u8) !void {
 /// Writes all bytes directly to standard error without buffering.
 pub fn writeStderr(bytes: []const u8) !void {
     return os_impl.writeStderr(bytes);
+}
+
+/// Polls a raw OS pipe handle for readability up to `timeout_ms` and reads
+/// available bytes into `buf`.
+pub fn pollReadPipe(raw_handle: i64, buf: []u8, timeout_ms: i32) !types.PipePollResult {
+    return os_impl.pollReadPipe(raw_handle, buf, timeout_ms);
+}
+
+/// Polls a supervisor exit-status pipe for a 4-byte exit word, returning `null`
+/// when pending, `error.EndOfStream` on EOF/short read, or the decoded `ExitStatus`.
+pub fn pollChildExitPipe(raw_handle: i64, timeout_ms: i32) !?types.ExitStatus {
+    return os_impl.pollChildExitPipe(raw_handle, timeout_ms);
 }

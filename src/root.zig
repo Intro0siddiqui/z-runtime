@@ -22,6 +22,7 @@ pub const log = @import("log.zig");
 pub const mem = @import("mem.zig");
 pub const input = @import("input.zig");
 pub const font_cache = @import("font_cache.zig");
+pub const dialog = @import("dialog.zig");
 
 // Convenience re-exports.
 pub const Loop = loop.Loop;
@@ -37,6 +38,10 @@ pub const KeyCode = types.KeyCode;
 pub const DirEntry = types.DirEntry;
 pub const DirEntryKind = types.DirEntryKind;
 pub const LogLevel = types.LogLevel;
+pub const ExitKind = types.ExitKind;
+pub const ExitStatus = types.ExitStatus;
+pub const PipePollState = types.PipePollState;
+pub const PipePollResult = types.PipePollResult;
 
 pub const nowNs = clock.nowNs;
 pub const sleepNs = clock.sleepNs;
@@ -45,6 +50,8 @@ pub const sleepNs = clock.sleepNs;
 comptime {
     _ = c_abi;
     safety.verifyModule("c_abi", c_abi);
+    safety.verifyModule("dialog", dialog);
+    safety.verifyModule("process", process);
     safety.assertPod(EventMask);
     safety.assertFfiSize(EventMask, 4);
     safety.assertPod(ReadyEvent);
@@ -69,4 +76,5 @@ test {
     _ = mem;
     _ = input;
     _ = font_cache;
+    _ = dialog;
 }

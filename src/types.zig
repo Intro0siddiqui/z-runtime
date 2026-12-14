@@ -1,5 +1,6 @@
 //! Shared OS-agnostic data types, error sets, and comptime ABI proofs.
 
+const std = @import("std");
 const safety = @import("safety.zig");
 
 /// Portable file metadata returned by `fs.statFd` and `fs.statPath`.
@@ -57,6 +58,62 @@ pub const LogLevel = enum(u8) {
             .err => "ERROR",
         };
     }
+};
+
+/// Child process termination classification.
+pub const ExitKind = enum(u8) {
+    exited = 0,
+    signaled = 1,
+    unknown = 2,
+};
+
+/// Decoded cross-platform child process exit status.
+pub const ExitStatus = struct {
+    kind: ExitKind,
+    code: i32,
+
+    /// Decodes a POSIX `waitpid(2)` status word (`wstatus`).
+    pub fn decodePosixWaitStatus(wstatus: i32) ExitStatus {
+        const raw: u32 = @bitCast(wstatus);
+        const termsig: u32 = raw & 0x7f;
+        if (termsig == 0) {
+            return .{
+                .kind = .exited,
+                .code = @intCast((raw >> 8) & 0xff),
+            };
+        }
+        if (termsig != 0x7f) {
+            return .{
+                .kind = .signaled,
+                .code = @intCast(termsig),
+            };
+        }
+        return .{
+            .kind = .unknown,
+            .code = wstatus,
+        };
+    }
+
+    /// Decodes a Windows `GetExitCodeProcess` exit code (`DWORD`).
+    pub fn decodeWindowsExitCode(exit_code: u32) ExitStatus {
+        return .{
+            .kind = .exited,
+            .code = @bitCast(exit_code),
+        };
+    }
+};
+
+/// State returned by a non-blocking or timed pipe read poll.
+pub const PipePollState = enum(u8) {
+    pending = 0,
+    ready = 1,
+    eof = 2,
+};
+
+/// Result of `process.pollReadPipe`.
+pub const PipePollResult = struct {
+    state: PipePollState,
+    bytes_read: usize,
 };
 
 /// OS-neutral logical keyboard codes mapped from Linux evdev, macOS Carbon VK,
@@ -167,6 +224,43 @@ comptime {
     safety.assertFfiSize(Protection, 1);
     safety.assertPod(DirEntryKind);
     safety.assertPod(LogLevel);
+    safety.assertPod(ExitKind);
+    safety.assertFfiSize(ExitKind, 1);
+    safety.assertNoPointers(ExitStatus);
+    safety.assertPod(PipePollState);
+    safety.assertFfiSize(PipePollState, 1);
+    safety.assertNoPointers(PipePollResult);
     safety.assertPod(KeyCode);
     safety.assertFfiSize(KeyCode, 2);
+}
+
+test "ExitStatus: decodePosixWaitStatus and decodeWindowsExitCode" {
+    // Normal exit 0
+    const ok = ExitStatus.decodePosixWaitStatus(0);
+    try std.testing.expectEqual(ExitKind.exited, ok.kind);
+    try std.testing.expectEqual(@as(i32, 0), ok.code);
+
+    // Normal exit 42 (42 << 8 = 10752)
+    const ex42 = ExitStatus.decodePosixWaitStatus(42 << 8);
+    try std.testing.expectEqual(ExitKind.exited, ex42.kind);
+    try std.testing.expectEqual(@as(i32, 42), ex42.code);
+
+    // Signaled SIGSEGV (11) with core dump bit (0x80)
+    const segv = ExitStatus.decodePosixWaitStatus(11 | 0x80);
+    try std.testing.expectEqual(ExitKind.signaled, segv.kind);
+    try std.testing.expectEqual(@as(i32, 11), segv.code);
+
+    // Signaled SIGSYS (31)
+    const sigsys = ExitStatus.decodePosixWaitStatus(31);
+    try std.testing.expectEqual(ExitKind.signaled, sigsys.kind);
+    try std.testing.expectEqual(@as(i32, 31), sigsys.code);
+
+    // Stopped (0x7f) -> unknown
+    const stopped = ExitStatus.decodePosixWaitStatus((19 << 8) | 0x7f);
+    try std.testing.expectEqual(ExitKind.unknown, stopped.kind);
+
+    // Windows exit code
+    const win = ExitStatus.decodeWindowsExitCode(0xC0000005);
+    try std.testing.expectEqual(ExitKind.exited, win.kind);
+    try std.testing.expectEqual(@as(i32, @bitCast(@as(u32, 0xC0000005))), win.code);
 }

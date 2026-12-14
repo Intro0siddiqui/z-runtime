@@ -4,6 +4,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 static void test_abi_and_time(void) {
     assert(zrt_abi_version() == ZRT_ABI_VERSION);
@@ -179,6 +182,72 @@ static void test_mem_dynlib_input_log(void) {
     zrt_log_write(99u, NULL, 0, NULL, 0);
 }
 
+
+static void test_exit_pipe_and_dialog(void) {
+    /* zrt_process_decode_wait_status */
+    ZrtExitStatus st;
+    assert(zrt_process_decode_wait_status(0, NULL) == ZRT_ERR_INVALID_ARG);
+
+    assert(zrt_process_decode_wait_status(42 << 8, &st) == ZRT_OK);
+    assert(st.kind == ZRT_EXIT_EXITED);
+    assert(st.code == 42);
+
+    assert(zrt_process_decode_wait_status(11, &st) == ZRT_OK);
+    assert(st.kind == ZRT_EXIT_SIGNALED);
+    assert(st.code == 11);
+
+    assert(zrt_process_decode_wait_status(31, &st) == ZRT_OK);
+    assert(st.kind == ZRT_EXIT_SIGNALED);
+    assert(st.code == 31);
+
+    /* zrt_dialog_decode_file_uri */
+    const char *uri = "file://localhost/tmp/hello%20world.txt";
+    size_t ulen = 0;
+    assert(zrt_dialog_decode_file_uri(NULL, 0, NULL, 0, NULL) == ZRT_ERR_INVALID_ARG);
+    assert(zrt_dialog_decode_file_uri(uri, strlen(uri), NULL, 0, &ulen) == ZRT_ERR_BUFFER_TOO_SMALL);
+    assert(ulen == strlen("/tmp/hello world.txt"));
+
+    char ubuf[64];
+    assert(zrt_dialog_decode_file_uri(uri, strlen(uri), ubuf, sizeof(ubuf), &ulen) == ZRT_OK);
+    assert(ulen == strlen("/tmp/hello world.txt"));
+    assert(strcmp(ubuf, "/tmp/hello world.txt") == 0);
+
+    const char *nul_uri = "file:///tmp/bad%00.txt";
+    assert(zrt_dialog_decode_file_uri(nul_uri, strlen(nul_uri), ubuf, sizeof(ubuf), &ulen) == ZRT_ERR_INVALID_ARG);
+
+    const char *bad_scheme = "https://example.com/a";
+    assert(zrt_dialog_decode_file_uri(bad_scheme, strlen(bad_scheme), ubuf, sizeof(ubuf), &ulen) == ZRT_ERR_INVALID_ARG);
+
+#ifndef _WIN32
+    /* Real POSIX pipe test for zrt_process_poll_exit_pipe */
+    int fds[2] = { -1, -1 };
+    assert(pipe(fds) == 0);
+
+    bool ready = true;
+    assert(zrt_process_poll_exit_pipe((int64_t)fds[0], 0, &ready, &st) == ZRT_OK);
+    assert(!ready);
+
+    int32_t wstatus = 42 << 8;
+    assert(write(fds[1], &wstatus, sizeof(wstatus)) == (ssize_t)sizeof(wstatus));
+
+    assert(zrt_process_poll_exit_pipe((int64_t)fds[0], 50, &ready, &st) == ZRT_OK);
+    assert(ready);
+    assert(st.kind == ZRT_EXIT_EXITED);
+    assert(st.code == 42);
+
+    int32_t sig_status = 11;
+    assert(write(fds[1], &sig_status, sizeof(sig_status)) == (ssize_t)sizeof(sig_status));
+    assert(zrt_process_poll_exit_pipe((int64_t)fds[0], 50, &ready, &st) == ZRT_OK);
+    assert(ready);
+    assert(st.kind == ZRT_EXIT_SIGNALED);
+    assert(st.code == 11);
+
+    close(fds[1]);
+    assert(zrt_process_poll_exit_pipe((int64_t)fds[0], 50, &ready, &st) == ZRT_ERR_IO);
+    close(fds[0]);
+#endif
+}
+
 int main(void) {
     test_abi_and_time();
     test_process();
@@ -186,6 +255,7 @@ int main(void) {
     test_dirs();
     test_fs();
     test_mem_dynlib_input_log();
+    test_exit_pipe_and_dialog();
     printf("c_abi_test: all C11 smoke checks passed\n");
     return 0;
 }

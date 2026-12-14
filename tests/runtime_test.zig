@@ -212,3 +212,101 @@ test "process, mem, input, dynlib, signal, font_cache contracts" {
     zr.font_cache.prewarm();
     try std.testing.expect(!zr.signal.isCrashHandlerInstalled() or zr.signal.isCrashHandlerInstalled());
 }
+
+test "process exit-pipe polling: pollReadPipe and pollChildExitPipe on real Linux pipe" {
+    if (builtin.os.tag != .linux) return;
+
+    const linux = std.os.linux;
+
+    // 1. pollReadPipe: pending -> ready -> eof
+    {
+        var fds: [2]i32 = .{ -1, -1 };
+        const rc = linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true });
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        defer {
+            if (fds[0] >= 0) _ = linux.close(fds[0]);
+            if (fds[1] >= 0) _ = linux.close(fds[1]);
+        }
+
+        var buf: [16]u8 = undefined;
+        const p0 = try zr.process.pollReadPipe(fds[0], &buf, 0);
+        try std.testing.expectEqual(zr.PipePollState.pending, p0.state);
+        try std.testing.expectEqual(@as(usize, 0), p0.bytes_read);
+
+        const msg = "ping";
+        const wrc = linux.write(fds[1], msg.ptr, msg.len);
+        try std.testing.expectEqual(@as(usize, 4), wrc);
+
+        const p1 = try zr.process.pollReadPipe(fds[0], &buf, 50);
+        try std.testing.expectEqual(zr.PipePollState.ready, p1.state);
+        try std.testing.expectEqual(@as(usize, 4), p1.bytes_read);
+        try std.testing.expectEqualStrings("ping", buf[0..p1.bytes_read]);
+
+        _ = linux.close(fds[1]);
+        fds[1] = -1;
+
+        const p2 = try zr.process.pollReadPipe(fds[0], &buf, 50);
+        try std.testing.expectEqual(zr.PipePollState.eof, p2.state);
+        try std.testing.expectEqual(@as(usize, 0), p2.bytes_read);
+    }
+
+    // 2. pollChildExitPipe: pending timeout, normal exit 42, SIGSEGV (11), SIGSYS (31), EOF
+    {
+        var fds: [2]i32 = .{ -1, -1 };
+        const rc = linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true });
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        defer {
+            if (fds[0] >= 0) _ = linux.close(fds[0]);
+            if (fds[1] >= 0) _ = linux.close(fds[1]);
+        }
+
+        // Pending timeout -> null
+        const pending = try zr.process.pollChildExitPipe(fds[0], 5);
+        try std.testing.expectEqual(@as(?zr.ExitStatus, null), pending);
+
+        // Normal exit code 42
+        const w_exit42: i32 = 42 << 8;
+        const b_exit42: [4]u8 = @bitCast(w_exit42);
+        try std.testing.expectEqual(@as(usize, 4), linux.write(fds[1], &b_exit42, 4));
+        const st42 = (try zr.process.pollChildExitPipe(fds[0], 50)) orelse return error.ExpectedStatus;
+        try std.testing.expectEqual(zr.ExitKind.exited, st42.kind);
+        try std.testing.expectEqual(@as(i32, 42), st42.code);
+
+        // Signaled SIGSEGV (11)
+        const w_segv: i32 = 11;
+        const b_segv: [4]u8 = @bitCast(w_segv);
+        try std.testing.expectEqual(@as(usize, 4), linux.write(fds[1], &b_segv, 4));
+        const st_segv = (try zr.process.pollChildExitPipe(fds[0], 50)) orelse return error.ExpectedStatus;
+        try std.testing.expectEqual(zr.ExitKind.signaled, st_segv.kind);
+        try std.testing.expectEqual(@as(i32, 11), st_segv.code);
+
+        // Signaled SIGSYS (31)
+        const w_sigsys: i32 = 31;
+        const b_sigsys: [4]u8 = @bitCast(w_sigsys);
+        try std.testing.expectEqual(@as(usize, 4), linux.write(fds[1], &b_sigsys, 4));
+        const st_sigsys = (try zr.process.pollChildExitPipe(fds[0], 50)) orelse return error.ExpectedStatus;
+        try std.testing.expectEqual(zr.ExitKind.signaled, st_sigsys.kind);
+        try std.testing.expectEqual(@as(i32, 31), st_sigsys.code);
+
+        // Close writer -> EndOfStream
+        _ = linux.close(fds[1]);
+        fds[1] = -1;
+        try std.testing.expectError(error.EndOfStream, zr.process.pollChildExitPipe(fds[0], 50));
+    }
+}
+
+test "dialog contract: percentDecodeFileUri across valid and invalid inputs" {
+    const alloc = std.testing.allocator;
+
+    const p1 = try zr.dialog.percentDecodeFileUri(alloc, "file:///home/ali/My%20Files/%E6%97%A5%E6%9C%AC%E8%AA%9E.pdf");
+    defer alloc.free(p1);
+    try std.testing.expectEqualStrings("/home/ali/My Files/日本語.pdf", p1);
+
+    const p2 = try zr.dialog.percentDecodeFileUri(alloc, "file://localhost/tmp/a%20b.txt");
+    defer alloc.free(p2);
+    try std.testing.expectEqualStrings("/tmp/a b.txt", p2);
+
+    try std.testing.expectError(error.InvalidPercentEncoding, zr.dialog.percentDecodeFileUri(alloc, "file:///tmp/%ZZ"));
+    try std.testing.expectError(error.EmbeddedNul, zr.dialog.percentDecodeFileUri(alloc, "file:///tmp/a%00b"));
+    try std.testing.expectError(error.InvalidUri, zr.dialog.percentDecodeFileUri(alloc, "http://example.com/a"));
+}

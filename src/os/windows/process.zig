@@ -1,10 +1,15 @@
-//! Windows process identity & raw stdio backend.
+//! Windows process identity, raw stdio, and exit-pipe polling backend.
 
 const std = @import("std");
 const windows = std.os.windows;
+const types = @import("../../types.zig");
 
 const STD_OUTPUT_HANDLE: u32 = @bitCast(@as(i32, -11));
 const STD_ERROR_HANDLE: u32 = @bitCast(@as(i32, -12));
+
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_BROKEN_PIPE: u32 = 109;
+const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
 
 extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
 extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
@@ -16,11 +21,38 @@ extern "kernel32" fn WriteFile(
     lpNumberOfBytesWritten: ?*u32,
     lpOverlapped: ?*anyopaque,
 ) callconv(.winapi) c_int;
+extern "kernel32" fn ReadFile(
+    hFile: windows.HANDLE,
+    lpBuffer: [*]u8,
+    nNumberOfBytesToRead: u32,
+    lpNumberOfBytesRead: ?*u32,
+    lpOverlapped: ?*anyopaque,
+) callconv(.winapi) c_int;
+extern "kernel32" fn PeekNamedPipe(
+    hNamedPipe: windows.HANDLE,
+    lpBuffer: ?[*]u8,
+    nBufferSize: u32,
+    lpBytesRead: ?*u32,
+    lpTotalBytesAvail: ?*u32,
+    lpBytesLeftThisMessage: ?*u32,
+) callconv(.winapi) c_int;
+extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
 extern "kernel32" fn GetEnvironmentVariableW(
     lpName: [*:0]const u16,
     lpBuffer: ?[*]u16,
     nSize: u32,
 ) callconv(.winapi) u32;
+
+pub const Error = error{
+    InvalidArgument,
+    InvalidStdHandle,
+    BadFileDescriptor,
+    WriteFailed,
+    WriteZero,
+    InputOutput,
+    EndOfStream,
+};
 
 /// Returns the current Windows process ID.
 pub fn pid() u32 {
@@ -51,7 +83,7 @@ pub fn uidOrUserTag(buf: []u8) []const u8 {
     return buf[0..copy_len];
 }
 
-fn writeHandle(std_handle_id: u32, bytes: []const u8) !void {
+fn writeHandle(std_handle_id: u32, bytes: []const u8) Error!void {
     if (bytes.len == 0) return;
     const raw = GetStdHandle(std_handle_id) orelse return error.InvalidStdHandle;
     if (raw == windows.INVALID_HANDLE_VALUE) return error.InvalidStdHandle;
@@ -70,11 +102,88 @@ fn writeHandle(std_handle_id: u32, bytes: []const u8) !void {
 }
 
 /// Writes all bytes directly to standard output.
-pub fn writeStdout(bytes: []const u8) !void {
+pub fn writeStdout(bytes: []const u8) Error!void {
     return writeHandle(STD_OUTPUT_HANDLE, bytes);
 }
 
 /// Writes all bytes directly to standard error.
-pub fn writeStderr(bytes: []const u8) !void {
+pub fn writeStderr(bytes: []const u8) Error!void {
     return writeHandle(STD_ERROR_HANDLE, bytes);
+}
+
+/// Polls a Windows pipe `HANDLE` using `PeekNamedPipe` + `ReadFile`, sleeping in
+/// bounded slices up to `timeout_ms` when `timeout_ms > 0`.
+pub fn pollReadPipe(raw_handle: i64, buf: []u8, timeout_ms: i32) Error!types.PipePollResult {
+    if (raw_handle == 0 or raw_handle == -1) return error.BadFileDescriptor;
+    if (timeout_ms < 0) return error.InvalidArgument;
+    if (buf.len == 0) return error.InvalidArgument;
+
+    const handle_int: usize = @truncate(@as(u64, @bitCast(raw_handle)));
+    const handle: windows.HANDLE = @ptrFromInt(handle_int);
+    if (handle == windows.INVALID_HANDLE_VALUE) return error.BadFileDescriptor;
+
+    const budget_ms: u32 = @intCast(timeout_ms);
+    var elapsed_ms: u32 = 0;
+
+    while (true) {
+        var avail: u32 = 0;
+        if (PeekNamedPipe(handle, null, 0, null, &avail, null) == 0) {
+            const err_code = GetLastError();
+            if (err_code == ERROR_BROKEN_PIPE or err_code == ERROR_PIPE_NOT_CONNECTED) {
+                return .{ .state = .eof, .bytes_read = 0 };
+            }
+            if (err_code == ERROR_INVALID_HANDLE) return error.BadFileDescriptor;
+            return error.InputOutput;
+        }
+
+        if (avail > 0) {
+            const to_read: u32 = @intCast(@min(@min(buf.len, @as(usize, avail)), std.math.maxInt(u32)));
+            var bytes_read: u32 = 0;
+            if (ReadFile(handle, buf.ptr, to_read, &bytes_read, null) == 0) {
+                const err_code = GetLastError();
+                if (err_code == ERROR_BROKEN_PIPE or err_code == ERROR_PIPE_NOT_CONNECTED) {
+                    return .{ .state = .eof, .bytes_read = 0 };
+                }
+                if (err_code == ERROR_INVALID_HANDLE) return error.BadFileDescriptor;
+                return error.InputOutput;
+            }
+            if (bytes_read == 0) return .{ .state = .eof, .bytes_read = 0 };
+            return .{ .state = .ready, .bytes_read = @as(usize, bytes_read) };
+        }
+
+        if (elapsed_ms >= budget_ms) {
+            return .{ .state = .pending, .bytes_read = 0 };
+        }
+        const slice_ms: u32 = @min(@as(u32, 5), budget_ms - elapsed_ms);
+        Sleep(slice_ms);
+        elapsed_ms += slice_ms;
+    }
+}
+
+/// Polls a supervisor exit-status pipe for a 4-byte Windows exit code (`u32`).
+/// Returns `null` when pending, `error.EndOfStream` on EOF/short read, or the decoded `ExitStatus`.
+pub fn pollChildExitPipe(raw_handle: i64, timeout_ms: i32) Error!?types.ExitStatus {
+    if (raw_handle == 0 or raw_handle == -1) return error.BadFileDescriptor;
+    if (timeout_ms < 0) return error.InvalidArgument;
+
+    var raw_bytes: [4]u8 = undefined;
+    const first = try pollReadPipe(raw_handle, &raw_bytes, timeout_ms);
+    switch (first.state) {
+        .pending => return null,
+        .eof => return error.EndOfStream,
+        .ready => {},
+    }
+
+    var total: usize = first.bytes_read;
+    const follow_timeout: i32 = if (timeout_ms > 0) timeout_ms else 50;
+    while (total < raw_bytes.len) {
+        const next = try pollReadPipe(raw_handle, raw_bytes[total..], follow_timeout);
+        switch (next.state) {
+            .ready => total += next.bytes_read,
+            .eof, .pending => return error.EndOfStream,
+        }
+    }
+
+    const exit_code: u32 = @bitCast(raw_bytes);
+    return types.ExitStatus.decodeWindowsExitCode(exit_code);
 }

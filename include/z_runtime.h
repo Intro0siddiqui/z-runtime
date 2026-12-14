@@ -70,6 +70,24 @@ typedef struct ZrtFileStat {
     uint8_t  _reserved[5];
 } ZrtFileStat;
 
+typedef enum ZrtExitKind {
+    ZRT_EXIT_EXITED   = 0u,
+    ZRT_EXIT_SIGNALED = 1u,
+    ZRT_EXIT_UNKNOWN  = 2u
+} ZrtExitKind;
+
+typedef enum ZrtPipePollState {
+    ZRT_PIPE_PENDING = 0u,
+    ZRT_PIPE_READY   = 1u,
+    ZRT_PIPE_EOF     = 2u
+} ZrtPipePollState;
+
+typedef struct ZrtExitStatus {
+    uint8_t kind;
+    uint8_t _pad[3];
+    int32_t code;
+} ZrtExitStatus;
+
 /* Returns the z-runtime C-ABI version (currently 1). */
 ZRT_API uint32_t zrt_abi_version(void);
 
@@ -108,6 +126,27 @@ ZRT_API int32_t zrt_process_write_stdout(const uint8_t *ptr, size_t len);
 
 /* Writes all bytes directly to stderr without buffering. */
 ZRT_API int32_t zrt_process_write_stderr(const uint8_t *ptr, size_t len);
+
+/*
+ * Polls a raw OS pipe handle for readability up to `timeout_ms` and reads
+ * available bytes into `out_buf`. Writes a ZrtPipePollState value to `*out_state`
+ * and bytes read to `*out_read`.
+ */
+ZRT_API int32_t zrt_process_poll_read_pipe(int64_t raw_handle,
+                                           uint8_t *out_buf, size_t out_cap,
+                                           int32_t timeout_ms,
+                                           uint8_t *out_state, size_t *out_read);
+
+/*
+ * Polls a supervisor exit-status pipe for a 4-byte exit word. Sets `*out_ready`
+ * to true and populates `*out_status` when an exit status arrives, or sets
+ * `*out_ready` to false when pending.
+ */
+ZRT_API int32_t zrt_process_poll_exit_pipe(int64_t raw_handle, int32_t timeout_ms,
+                                           bool *out_ready, ZrtExitStatus *out_status);
+
+/* Decodes a raw POSIX waitpid(2) status word into `ZrtExitStatus`. */
+ZRT_API int32_t zrt_process_decode_wait_status(int32_t raw_status, ZrtExitStatus *out_status);
 
 /* ============================================================================
  * Environment Variables
@@ -268,6 +307,28 @@ ZRT_API void zrt_font_cache_prewarm(void);
 ZRT_API void zrt_log_write(uint32_t level,
                            const char *tag_ptr, size_t tag_len,
                            const char *msg_ptr, size_t msg_len);
+
+/* ============================================================================
+ * Native File Picker Dialog & File URI Decoding
+ * ============================================================================ */
+
+/*
+ * Pure-Zig RFC 8089 `file://` URI decoder (`file:///...` and `file://localhost/...`).
+ * Rejects invalid percent escapes and embedded NUL (`%00`) bytes with ZRT_ERR_INVALID_ARG.
+ */
+ZRT_API int32_t zrt_dialog_decode_file_uri(const char *uri_ptr, size_t uri_len,
+                                           char *out_buf, size_t out_cap, size_t *out_len);
+
+/*
+ * Opens the platform native file/directory picker dialog.
+ * Writes NUL-separated UTF-8 paths with a trailing NUL into `out_buf` and the
+ * total byte length excluding the final NUL into `*out_len`.
+ * Sets `*out_cancelled` (if non-NULL) to true when the user cancels.
+ */
+ZRT_API int32_t zrt_dialog_open_file(const char *title_ptr, size_t title_len,
+                                     bool multiple, bool directory,
+                                     char *out_buf, size_t out_cap,
+                                     size_t *out_len, bool *out_cancelled);
 
 /* ============================================================================
  * Legacy Event Loop & Clock Exports (`zr_*`, preserved for backwards compat)
