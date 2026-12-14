@@ -4,6 +4,7 @@ const std = @import("std");
 const safety = @import("../../safety.zig");
 
 var crash_log_path: safety.BoundedBuf(512) = safety.BoundedBuf(512).init();
+var install_claimed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 var handler_installed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
 fn signalName(sig: std.c.SIG) []const u8 {
@@ -50,7 +51,17 @@ fn crashSignalHandler(sig: std.c.SIG) callconv(.c) void {
 /// Installs an async-signal-safe crash handler with `SA.RESETHAND` for
 /// `SIGSEGV`, `SIGABRT`, `SIGBUS`, `SIGFPE`, and `SIGILL`.
 pub fn installCrashHandler(log_path: []const u8) !void {
-    crash_log_path = try safety.BoundedBuf(512).fromSlice(log_path);
+    const next_path = safety.BoundedBuf(512).fromCStrSlice(log_path) catch |err| switch (err) {
+        error.InvalidInput => return error.InvalidPath,
+        error.BufferOverflow => return error.PathTooLong,
+    };
+
+    if (install_claimed.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
+        return;
+    }
+    errdefer install_claimed.store(false, .release);
+
+    crash_log_path = next_path;
 
     var mask: std.c.sigset_t = 0;
     _ = std.c.sigemptyset(&mask);

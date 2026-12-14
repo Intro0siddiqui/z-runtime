@@ -5,11 +5,14 @@ const std = @import("std");
 const linux = std.os.linux;
 const safety = @import("../../safety.zig");
 const types = @import("../../types.zig");
+const process = @import("process.zig");
 
 const FileTag = struct {};
 
 /// Nominal owned Linux file descriptor handle (invalid = -1).
 pub const Handle = safety.OwnedHandle(FileTag, i32, -1);
+
+var atomic_tmp_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 
 pub const Error = error{
     FileNotFound,
@@ -54,9 +57,10 @@ fn mapErrno(err: linux.E) Error {
 }
 
 fn toZPath(path: []const u8) Error!safety.BoundedBuf(4096) {
-    if (path.len == 0) return error.InvalidArgument;
-    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidArgument;
-    return safety.BoundedBuf(4096).fromSlice(path) catch error.NameTooLong;
+    return safety.BoundedBuf(4096).fromCStrSlice(path) catch |err| switch (err) {
+        error.InvalidInput => error.InvalidArgument,
+        error.BufferOverflow => error.NameTooLong,
+    };
 }
 
 /// Opens an existing file read-only without following a final symlink.
@@ -84,6 +88,26 @@ pub fn openWriteCreate(path: []const u8, mode: u32) Error!Handle {
         .ACCMODE = .WRONLY,
         .CREAT = true,
         .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    while (true) {
+        const rc = linux.openat(linux.AT.FDCWD, zpath.sliceZ().ptr, flags, @intCast(mode));
+        switch (linux.errno(rc)) {
+            .SUCCESS => return Handle.fromRaw(@intCast(rc)),
+            .INTR => continue,
+            else => |e| return mapErrno(e),
+        }
+    }
+}
+
+/// Creates a brand-new file exclusively without following symlinks (`O_CREAT | O_EXCL | O_NOFOLLOW`).
+fn openWriteCreateExcl(path: []const u8, mode: u32) Error!Handle {
+    const zpath = try toZPath(path);
+    const flags: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .EXCL = true,
+        .NOFOLLOW = true,
         .CLOEXEC = true,
     };
     while (true) {
@@ -229,8 +253,10 @@ pub fn chmodOwnerOnly(path: []const u8, is_dir: bool) Error!void {
     }
 }
 
-/// Atomically copies `src_path` to `dst_path` via sibling `<dst>.tmp.<pid>` + rename.
+/// Atomically copies `src_path` to `dst_path` via an exclusively created sibling
+/// temp file `<dst>.tmp.<pid>.<tid>.<seq>` + `rename`.
 pub fn atomicCopyFile(src_path: []const u8, dst_path: []const u8) Error!void {
+    _ = try toZPath(dst_path);
     var src = try openReadNoFollow(src_path);
     defer close(&src);
 
@@ -238,15 +264,29 @@ pub fn atomicCopyFile(src_path: []const u8, dst_path: []const u8) Error!void {
     const mode: u32 = if ((st.mode & 0o777) != 0) (st.mode & 0o777) else 0o644;
 
     var tmp_buf = safety.BoundedBuf(4096).init();
-    tmp_buf.appendSlice(dst_path) catch return error.NameTooLong;
-    tmp_buf.appendSlice(".tmp.") catch return error.NameTooLong;
+    var dst: Handle = Handle.invalid;
+    var attempt: usize = 0;
+    while (attempt < 16) : (attempt += 1) {
+        const seq = atomic_tmp_seq.fetchAdd(1, .monotonic);
+        tmp_buf.clear();
+        tmp_buf.appendSlice(dst_path) catch return error.NameTooLong;
+        var suffix_buf: [64]u8 = undefined;
+        const suffix = std.fmt.bufPrint(&suffix_buf, ".tmp.{d}.{d}.{d}", .{
+            process.pid(),
+            process.tid(),
+            seq,
+        }) catch return error.Unexpected;
+        tmp_buf.appendSlice(suffix) catch return error.NameTooLong;
 
-    var pid_chars: [16]u8 = undefined;
-    const pid_str = std.fmt.bufPrint(&pid_chars, "{d}", .{linux.getpid()}) catch return error.Unexpected;
-    tmp_buf.appendSlice(pid_str) catch return error.NameTooLong;
+        dst = openWriteCreateExcl(tmp_buf.slice(), mode) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+        break;
+    }
+    if (!dst.isValid()) return error.PathAlreadyExists;
 
     const tmp_path = tmp_buf.slice();
-    var dst = try openWriteCreate(tmp_path, mode);
     errdefer {
         close(&dst);
         unlink(tmp_path) catch {};

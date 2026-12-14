@@ -3,16 +3,20 @@
 const std = @import("std");
 const safety = @import("../../safety.zig");
 const types = @import("../../types.zig");
+const process = @import("process.zig");
 
 const FileTag = struct {};
 
 /// Nominal owned POSIX file descriptor handle (`-1` is invalid).
 pub const Handle = safety.OwnedHandle(FileTag, i32, -1);
 
+var atomic_tmp_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
 pub const FsError = error{
     BufferOverflow,
     FileNotFound,
     AccessDenied,
+    BadFileDescriptor,
     IsDir,
     NotDir,
     PathAlreadyExists,
@@ -39,6 +43,7 @@ fn mapErrno(err: std.c.E, fallback: FsError) FsError {
     return switch (err) {
         .NOENT => error.FileNotFound,
         .ACCES, .PERM => error.AccessDenied,
+        .BADF => error.BadFileDescriptor,
         .ISDIR => error.IsDir,
         .NOTDIR => error.NotDir,
         .EXIST => error.PathAlreadyExists,
@@ -50,9 +55,16 @@ fn mapErrno(err: std.c.E, fallback: FsError) FsError {
     };
 }
 
+fn toZPath(path: []const u8) FsError!safety.BoundedBuf(4096) {
+    return safety.BoundedBuf(4096).fromCStrSlice(path) catch |err| switch (err) {
+        error.InvalidInput => error.InvalidPath,
+        error.BufferOverflow => error.NameTooLong,
+    };
+}
+
 /// Opens an existing file read-only without following a final symlink.
 pub fn openReadNoFollow(path: []const u8) !Handle {
-    const zpath = try safety.BoundedBuf(4096).fromSlice(path);
+    const zpath = try toZPath(path);
     const flags: std.c.O = .{
         .ACCMODE = .RDONLY,
         .NOFOLLOW = true,
@@ -69,11 +81,31 @@ pub fn openReadNoFollow(path: []const u8) !Handle {
 
 /// Opens or creates a file for writing (truncating existing content).
 pub fn openWriteCreate(path: []const u8, mode: u32) !Handle {
-    const zpath = try safety.BoundedBuf(4096).fromSlice(path);
+    const zpath = try toZPath(path);
     const flags: std.c.O = .{
         .ACCMODE = .WRONLY,
         .CREAT = true,
         .TRUNC = true,
+        .CLOEXEC = true,
+    };
+    const c_mode: c_uint = @intCast(mode);
+    while (true) {
+        const fd = std.c.open(zpath.sliceZ().ptr, flags, c_mode);
+        if (fd >= 0) return Handle.fromRaw(fd);
+        const e = currentErrno();
+        if (e == .INTR) continue;
+        return mapErrno(e, error.SystemError);
+    }
+}
+
+/// Creates a brand-new file exclusively without following symlinks (`O_CREAT | O_EXCL | O_NOFOLLOW`).
+fn openWriteCreateExcl(path: []const u8, mode: u32) !Handle {
+    const zpath = try toZPath(path);
+    const flags: std.c.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .EXCL = true,
+        .NOFOLLOW = true,
         .CLOEXEC = true,
     };
     const c_mode: c_uint = @intCast(mode);
@@ -95,6 +127,7 @@ pub fn close(handle: *Handle) void {
 
 /// Reads up to `buf.len` bytes from `handle`, retrying on `EINTR`. Returns 0 on EOF.
 pub fn read(handle: Handle, buf: []u8) !usize {
+    if (!handle.isValid()) return error.BadFileDescriptor;
     if (buf.len == 0) return 0;
     const fd = handle.raw();
     while (true) {
@@ -108,6 +141,7 @@ pub fn read(handle: Handle, buf: []u8) !usize {
 
 /// Writes all bytes in `bytes` to `handle`, looping on partial writes and `EINTR`.
 pub fn writeAll(handle: Handle, bytes: []const u8) !void {
+    if (!handle.isValid()) return error.BadFileDescriptor;
     const fd = handle.raw();
     var written: usize = 0;
     while (written < bytes.len) {
@@ -136,6 +170,7 @@ fn statToFileStat(st: std.c.Stat) types.FileStat {
 
 /// Returns portable metadata for an open file handle.
 pub fn statFd(handle: Handle) !types.FileStat {
+    if (!handle.isValid()) return error.BadFileDescriptor;
     var st: std.c.Stat = undefined;
     if (std.c.fstat(handle.raw(), &st) != 0) {
         return mapErrno(currentErrno(), error.StatFailed);
@@ -145,7 +180,7 @@ pub fn statFd(handle: Handle) !types.FileStat {
 
 /// Returns portable metadata for a path (does not follow final symlink).
 pub fn statPath(path: []const u8) !types.FileStat {
-    const zpath = try safety.BoundedBuf(4096).fromSlice(path);
+    const zpath = try toZPath(path);
     var st: std.c.Stat = undefined;
     if (std.c.fstatat(std.c.AT.FDCWD, zpath.sliceZ().ptr, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) {
         return mapErrno(currentErrno(), error.StatFailed);
@@ -155,7 +190,9 @@ pub fn statPath(path: []const u8) !types.FileStat {
 
 /// Recursively creates `path` and any missing parent directories (`0o755`, ignoring `EEXIST`).
 pub fn createDirAll(path: []const u8) !void {
-    if (path.len == 0) return;
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) {
+        return error.InvalidPath;
+    }
 
     var prefix = safety.BoundedBuf(4096).init();
     var i: usize = 0;
@@ -180,29 +217,44 @@ pub fn createDirAll(path: []const u8) !void {
 
 /// Restricts permissions on `path` to owner-only (`0o700` for dirs, `0o600` for files).
 pub fn chmodOwnerOnly(path: []const u8, is_dir: bool) !void {
-    const zpath = try safety.BoundedBuf(4096).fromSlice(path);
+    const zpath = try toZPath(path);
     const mode: std.c.mode_t = if (is_dir) 0o700 else 0o600;
     if (std.c.chmod(zpath.sliceZ().ptr, mode) != 0) {
         return mapErrno(currentErrno(), error.ChmodFailed);
     }
 }
 
-/// Atomically copies `src_path` to `dst_path` via a sibling temp file `<dst>.tmp.<pid>` + `rename`.
+/// Atomically copies `src_path` to `dst_path` via an exclusively created sibling
+/// temp file `<dst>.tmp.<pid>.<tid>.<seq>` + `rename`.
 pub fn atomicCopyFile(src_path: []const u8, dst_path: []const u8) !void {
+    _ = try toZPath(dst_path);
     var src = try openReadNoFollow(src_path);
     defer close(&src);
 
     var tmp_buf = safety.BoundedBuf(4096).init();
-    try tmp_buf.appendSlice(dst_path);
-    try tmp_buf.appendSlice(".tmp.");
-    var pid_str_buf: [32]u8 = undefined;
-    const pid_raw = std.c.getpid();
-    const pid_u32: u32 = if (pid_raw < 0) 0 else @intCast(pid_raw);
-    const pid_str = std.fmt.bufPrint(&pid_str_buf, "{d}", .{pid_u32}) catch return error.BufferOverflow;
-    try tmp_buf.appendSlice(pid_str);
+    var dst: Handle = Handle.invalid;
+    var attempt: usize = 0;
+    while (attempt < 16) : (attempt += 1) {
+        const seq = atomic_tmp_seq.fetchAdd(1, .monotonic);
+        tmp_buf.clear();
+        try tmp_buf.appendSlice(dst_path);
+        var suffix_buf: [64]u8 = undefined;
+        const suffix = std.fmt.bufPrint(&suffix_buf, ".tmp.{d}.{d}.{d}", .{
+            process.pid(),
+            process.tid(),
+            seq,
+        }) catch return error.BufferOverflow;
+        try tmp_buf.appendSlice(suffix);
+
+        dst = openWriteCreateExcl(tmp_buf.slice(), 0o600) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+        break;
+    }
+    if (!dst.isValid()) return error.PathAlreadyExists;
 
     const tmp_path = tmp_buf.slice();
-    var dst = try openWriteCreate(tmp_path, 0o600);
     var dst_closed = false;
     errdefer {
         if (!dst_closed) close(&dst);
@@ -224,7 +276,7 @@ pub fn atomicCopyFile(src_path: []const u8, dst_path: []const u8) !void {
 
 /// Appends `bytes` to `path`, creating it if it does not exist.
 pub fn appendFile(path: []const u8, bytes: []const u8) !void {
-    const zpath = try safety.BoundedBuf(4096).fromSlice(path);
+    const zpath = try toZPath(path);
     const flags: std.c.O = .{
         .ACCMODE = .WRONLY,
         .CREAT = true,
@@ -247,7 +299,7 @@ pub fn appendFile(path: []const u8, bytes: []const u8) !void {
 
 /// Removes a file or symlink at `path`.
 pub fn unlink(path: []const u8) !void {
-    const zpath = try safety.BoundedBuf(4096).fromSlice(path);
+    const zpath = try toZPath(path);
     if (std.c.unlink(zpath.sliceZ().ptr) != 0) {
         return mapErrno(currentErrno(), error.UnlinkFailed);
     }
@@ -255,8 +307,8 @@ pub fn unlink(path: []const u8) !void {
 
 /// Renames/replaces `old_path` to `new_path`.
 pub fn rename(old_path: []const u8, new_path: []const u8) !void {
-    const zold = try safety.BoundedBuf(4096).fromSlice(old_path);
-    const znew = try safety.BoundedBuf(4096).fromSlice(new_path);
+    const zold = try toZPath(old_path);
+    const znew = try toZPath(new_path);
     if (std.c.rename(zold.sliceZ().ptr, znew.sliceZ().ptr) != 0) {
         return mapErrno(currentErrno(), error.RenameFailed);
     }
@@ -264,7 +316,7 @@ pub fn rename(old_path: []const u8, new_path: []const u8) !void {
 
 /// Lists non-dot entries in directory `path`. Caller frees via `fs.freeDirEntries`.
 pub fn readDir(allocator: std.mem.Allocator, path: []const u8) ![]types.DirEntry {
-    const zpath = try safety.BoundedBuf(4096).fromSlice(path);
+    const zpath = try toZPath(path);
     const dir = std.c.opendir(zpath.sliceZ().ptr) orelse {
         return mapErrno(currentErrno(), error.OpenDirFailed);
     };
@@ -276,7 +328,16 @@ pub fn readDir(allocator: std.mem.Allocator, path: []const u8) ![]types.DirEntry
         entries.deinit(allocator);
     }
 
-    while (std.c.readdir(dir)) |ent| {
+    while (true) {
+        std.c._errno().* = 0;
+        const ent = std.c.readdir(dir) orelse {
+            const err_num = std.c._errno().*;
+            if (err_num != 0) {
+                return mapErrno(@enumFromInt(err_num), error.ReadFailed);
+            }
+            break;
+        };
+
         const name_slice: []const u8 = ent.name[0..ent.namlen];
         if (std.mem.eql(u8, name_slice, ".") or std.mem.eql(u8, name_slice, "..")) {
             continue;

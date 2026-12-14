@@ -48,6 +48,36 @@ test "env contract: set, get, getNonEmpty, isTruthy, unset, ScopedEnv" {
     try std.testing.expectEqual(@as(?[]u8, null), try zr.env.get(alloc, key));
 }
 
+test "env edge cases: >4KB values and invalid keys/values" {
+    const alloc = std.testing.allocator;
+    const key = "Z_RUNTIME_LONG_ENV_TEST_VAR";
+
+    // Reject empty, '=', and embedded NUL in keys/values.
+    try std.testing.expectError(error.InvalidKey, zr.env.get(alloc, ""));
+    try std.testing.expectError(error.InvalidKey, zr.env.get(alloc, "BAD=KEY"));
+    try std.testing.expectError(error.InvalidKey, zr.env.get(alloc, "BAD\x00KEY"));
+    try std.testing.expectError(error.InvalidKey, zr.env.set("", "v"));
+    try std.testing.expectError(error.InvalidKey, zr.env.set("A=B", "v"));
+    try std.testing.expectError(error.InvalidValue, zr.env.set(key, "bad\x00val"));
+    try std.testing.expectError(error.InvalidKey, zr.env.unset("BAD\x00KEY"));
+
+    // Values > 4096 bytes round-trip cleanly via heap fallback.
+    const long_val = try alloc.alloc(u8, 6000);
+    defer alloc.free(long_val);
+    @memset(long_val, 'X');
+
+    {
+        var scoped = try zr.env.ScopedEnv.init(alloc, key, long_val);
+        defer scoped.deinit();
+
+        const got = (try zr.env.get(alloc, key)) orelse return error.MissingEnv;
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(long_val, got);
+    }
+
+    try std.testing.expectEqual(@as(?[]u8, null), try zr.env.get(alloc, key));
+}
+
 test "dirs contract: profile, cache, data, downloads, temp, current, absolutize" {
     const alloc = std.testing.allocator;
 
@@ -118,6 +148,7 @@ test "fs contract: createDirAll, openWriteCreate, read, statFd, statPath, atomic
     }
 
     try zr.fs.atomicCopyFile(src_path, dst_path);
+    try zr.fs.atomicCopyFile(src_path, dst_path);
     const dst_stat = try zr.fs.statPath(dst_path);
     try std.testing.expect(dst_stat.is_regular);
     try std.testing.expectEqual(@as(u64, 16), dst_stat.size);
@@ -128,6 +159,32 @@ test "fs contract: createDirAll, openWriteCreate, read, statFd, statPath, atomic
 
     try zr.fs.unlink(src_path);
     try zr.fs.unlink(dst_path);
+}
+
+test "safety guards: invalid handles, NUL-byte smuggling, and empty paths" {
+    const alloc = std.testing.allocator;
+
+    // Invalid file handle returns BadFileDescriptor instead of panicking.
+    var buf: [16]u8 = undefined;
+    try std.testing.expectError(error.BadFileDescriptor, zr.fs.read(zr.fs.Handle.invalid, &buf));
+    try std.testing.expectError(error.BadFileDescriptor, zr.fs.writeAll(zr.fs.Handle.invalid, "x"));
+    try std.testing.expectError(error.BadFileDescriptor, zr.fs.statFd(zr.fs.Handle.invalid));
+
+    // Invalid dynlib handle returns null instead of panicking.
+    const invalid_lib = zr.dynlib.Library{ .handle = zr.dynlib.Handle.invalid };
+    try std.testing.expectEqual(@as(?*const fn () callconv(.c) void, null), invalid_lib.lookup(*const fn () callconv(.c) void, "malloc"));
+    try std.testing.expectEqual(@as(?*const fn () callconv(.c) void, null), zr.dynlib.lookupProcessGlobal(*const fn () callconv(.c) void, ""));
+    try std.testing.expectEqual(@as(?*const fn () callconv(.c) void, null), zr.dynlib.lookupProcessGlobal(*const fn () callconv(.c) void, "bad\x00sym"));
+
+    // Empty and embedded-NUL paths are rejected across fs, dynlib, and signal.
+    try std.testing.expect(std.meta.isError(zr.fs.openReadNoFollow("")));
+    try std.testing.expect(std.meta.isError(zr.fs.openReadNoFollow("foo\x00bar")));
+    try std.testing.expect(std.meta.isError(zr.fs.readDir(alloc, "")));
+    try std.testing.expect(std.meta.isError(zr.fs.readDir(alloc, "foo\x00bar")));
+    try std.testing.expect(std.meta.isError(zr.dynlib.Library.open("")));
+    try std.testing.expect(std.meta.isError(zr.dynlib.Library.open("lib\x00.so")));
+    try std.testing.expect(std.meta.isError(zr.signal.installCrashHandler("")));
+    try std.testing.expect(std.meta.isError(zr.signal.installCrashHandler("crash\x00.log")));
 }
 
 test "process, mem, input, dynlib, signal, font_cache contracts" {

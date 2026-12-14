@@ -20,6 +20,9 @@ pub fn sharedLibExt() []const u8 {
 
 /// Loads a dynamic library by UTF-8 path or search name via `LoadLibraryW`.
 pub fn open(path: []const u8) !Handle {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) {
+        return error.InvalidPath;
+    }
     var path_buf: [512]u16 = undefined;
     if (path.len >= path_buf.len) return error.NameTooLong;
     const len = try std.unicode.utf8ToUtf16Le(path_buf[0 .. path_buf.len - 1], path);
@@ -40,14 +43,15 @@ pub fn close(handle: *Handle) void {
 
 /// Looks up a raw symbol pointer inside `handle` via `GetProcAddress`.
 pub fn lookupRaw(handle: Handle, symbol_name: []const u8) ?*anyopaque {
+    if (!handle.isValid()) return null;
     const mod = handle.raw() orelse return null;
-    var name_buf = safety.BoundedBuf(512).fromSlice(symbol_name) catch return null;
+    const name_buf = safety.BoundedBuf(512).fromCStrSlice(symbol_name) catch return null;
     return GetProcAddress(mod, name_buf.sliceZ().ptr);
 }
 
 /// Looks up a raw symbol pointer in the current executable module via `GetModuleHandleW(null)`.
 pub fn lookupProcessGlobalRaw(symbol_name: []const u8) ?*anyopaque {
     const mod = GetModuleHandleW(null) orelse return null;
-    var name_buf = safety.BoundedBuf(512).fromSlice(symbol_name) catch return null;
+    const name_buf = safety.BoundedBuf(512).fromCStrSlice(symbol_name) catch return null;
     return GetProcAddress(mod, name_buf.sliceZ().ptr);
 }

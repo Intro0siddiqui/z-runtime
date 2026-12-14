@@ -4,10 +4,13 @@ const std = @import("std");
 const windows = std.os.windows;
 const safety = @import("../../safety.zig");
 const types = @import("../../types.zig");
+const process = @import("process.zig");
 
 const FileTag = struct {};
 
 pub const Handle = safety.OwnedHandle(FileTag, windows.HANDLE, windows.INVALID_HANDLE_VALUE);
+
+var atomic_tmp_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -17,6 +20,7 @@ const FILE_SHARE_READ: u32 = 0x0000_0001;
 const FILE_SHARE_WRITE: u32 = 0x0000_0002;
 const FILE_SHARE_DELETE: u32 = 0x0000_0004;
 
+const CREATE_NEW: u32 = 1;
 const CREATE_ALWAYS: u32 = 2;
 const OPEN_EXISTING: u32 = 3;
 const OPEN_ALWAYS: u32 = 4;
@@ -32,10 +36,15 @@ const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
 
 const GET_FILEEX_INFO_STANDARD: u32 = 0;
 
+const FileAttributeTagInfo: u32 = 9;
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_NO_MORE_FILES: u32 = 18;
+const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
 const FILETIME = extern struct {
@@ -54,6 +63,11 @@ const BY_HANDLE_FILE_INFORMATION = extern struct {
     nNumberOfLinks: u32,
     nFileIndexHigh: u32,
     nFileIndexLow: u32,
+};
+
+const FILE_ATTRIBUTE_TAG_INFO = extern struct {
+    FileAttributes: u32,
+    ReparseTag: u32,
 };
 
 const WIN32_FILE_ATTRIBUTE_DATA = extern struct {
@@ -79,7 +93,6 @@ const WIN32_FIND_DATAW = extern struct {
 };
 
 extern "kernel32" fn GetLastError() callconv(.winapi) u32;
-extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
 extern "kernel32" fn CreateFileW(
     lpFileName: [*:0]const u16,
     dwDesiredAccess: u32,
@@ -107,6 +120,12 @@ extern "kernel32" fn GetFileInformationByHandle(
     hFile: windows.HANDLE,
     lpFileInformation: *BY_HANDLE_FILE_INFORMATION,
 ) callconv(.winapi) c_int;
+extern "kernel32" fn GetFileInformationByHandleEx(
+    hFile: windows.HANDLE,
+    FileInformationClass: u32,
+    lpFileInformation: *anyopaque,
+    dwBufferSize: u32,
+) callconv(.winapi) c_int;
 extern "kernel32" fn GetFileAttributesExW(
     lpFileName: [*:0]const u16,
     fInfoLevelId: u32,
@@ -132,8 +151,16 @@ extern "kernel32" fn FindNextFileW(
 ) callconv(.winapi) c_int;
 extern "kernel32" fn FindClose(hFindFile: windows.HANDLE) callconv(.winapi) c_int;
 
+fn validatePath(input: []const u8) !void {
+    if (input.len == 0 or std.mem.indexOfScalar(u8, input, 0) != null) {
+        return error.InvalidPath;
+    }
+}
+
 /// Zero-heap UTF-8 to NUL-terminated UTF-16LE conversion into a caller-provided stack buffer.
+/// Rejects empty paths and embedded NUL bytes (`0x00`).
 fn utf8ToUtf16LeZ(buf: *[512]u16, input: []const u8) ![:0]const u16 {
+    try validatePath(input);
     if (input.len >= buf.len) return error.NameTooLong;
     const len = try std.unicode.utf8ToUtf16Le(buf[0 .. buf.len - 1], input);
     buf[len] = 0;
@@ -144,7 +171,7 @@ fn mapWinError(err_code: u32) anyerror {
     return switch (err_code) {
         ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND => error.FileNotFound,
         ERROR_ACCESS_DENIED => error.AccessDenied,
-        ERROR_ALREADY_EXISTS => error.PathAlreadyExists,
+        ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS => error.PathAlreadyExists,
         else => error.Unexpected,
     };
 }
@@ -163,7 +190,8 @@ fn statFromAttributes(attrs: u32, size_high: u32, size_low: u32) types.FileStat 
     };
 }
 
-/// Opens an existing file read-only without following a final symlink/reparse point.
+/// Opens an existing file read-only without following a final symlink or mount point.
+/// Allows non-symlink reparse points such as OneDrive/Cloud Files placeholders.
 pub fn openReadNoFollow(path: []const u8) !Handle {
     var path_buf: [512]u16 = undefined;
     const path_w = try utf8ToUtf16LeZ(&path_buf, path);
@@ -189,8 +217,23 @@ pub fn openReadNoFollow(path: []const u8) !Handle {
     }
 
     if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        windows.CloseHandle(raw);
-        return error.IsSymlink;
+        var tag_info: FILE_ATTRIBUTE_TAG_INFO = undefined;
+        if (GetFileInformationByHandleEx(
+            raw,
+            FileAttributeTagInfo,
+            &tag_info,
+            @sizeOf(FILE_ATTRIBUTE_TAG_INFO),
+        ) == 0) {
+            const err = GetLastError();
+            windows.CloseHandle(raw);
+            return mapWinError(err);
+        }
+        if (tag_info.ReparseTag == IO_REPARSE_TAG_SYMLINK or
+            tag_info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT)
+        {
+            windows.CloseHandle(raw);
+            return error.IsSymlink;
+        }
     }
 
     return Handle.fromRaw(raw);
@@ -217,6 +260,26 @@ pub fn openWriteCreate(path: []const u8, mode: u32) !Handle {
     return Handle.fromRaw(raw);
 }
 
+/// Creates a brand-new file exclusively (`CREATE_NEW`), failing if it already exists.
+fn openWriteCreateExcl(path: []const u8) !Handle {
+    var path_buf: [512]u16 = undefined;
+    const path_w = try utf8ToUtf16LeZ(&path_buf, path);
+
+    const raw = CreateFileW(
+        path_w.ptr,
+        GENERIC_WRITE,
+        FILE_SHARE_READ,
+        null,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL,
+        null,
+    );
+    if (raw == windows.INVALID_HANDLE_VALUE) {
+        return mapWinError(GetLastError());
+    }
+    return Handle.fromRaw(raw);
+}
+
 /// Closes an owned file handle and invalidates it.
 pub fn close(handle: *Handle) void {
     if (handle.take()) |raw| {
@@ -226,6 +289,7 @@ pub fn close(handle: *Handle) void {
 
 /// Reads up to `buf.len` bytes from `handle`. Returns 0 on EOF.
 pub fn read(handle: Handle, buf: []u8) !usize {
+    if (!handle.isValid()) return error.BadFileDescriptor;
     if (buf.len == 0) return 0;
     const to_read: u32 = @intCast(@min(buf.len, std.math.maxInt(u32)));
     var bytes_read: u32 = 0;
@@ -237,6 +301,7 @@ pub fn read(handle: Handle, buf: []u8) !usize {
 
 /// Writes all bytes in `bytes` to `handle`, looping on partial writes.
 pub fn writeAll(handle: Handle, bytes: []const u8) !void {
+    if (!handle.isValid()) return error.BadFileDescriptor;
     var offset: usize = 0;
     while (offset < bytes.len) {
         const remaining = bytes[offset..];
@@ -252,6 +317,7 @@ pub fn writeAll(handle: Handle, bytes: []const u8) !void {
 
 /// Returns portable metadata for an open file handle.
 pub fn statFd(handle: Handle) !types.FileStat {
+    if (!handle.isValid()) return error.BadFileDescriptor;
     var info: BY_HANDLE_FILE_INFORMATION = undefined;
     if (GetFileInformationByHandle(handle.raw(), &info) == 0) {
         return mapWinError(GetLastError());
@@ -288,7 +354,7 @@ fn createSingleDir(path: []const u8) !void {
 
 /// Recursively creates `path` and any missing parent directories.
 pub fn createDirAll(path: []const u8) !void {
-    if (path.len == 0) return;
+    try validatePath(path);
 
     var start: usize = 0;
     if (path.len >= 2 and path[1] == ':') {
@@ -322,25 +388,41 @@ pub fn createDirAll(path: []const u8) !void {
 
 /// Restricts permissions to owner-only (no-op / best-effort on Windows).
 pub fn chmodOwnerOnly(path: []const u8, is_dir: bool) !void {
-    _ = path;
+    try validatePath(path);
     _ = is_dir;
 }
 
-/// Atomically copies `src_path` to `dst_path` via a sibling temporary file + `MoveFileExW`.
+/// Atomically copies `src_path` to `dst_path` via an exclusively created sibling
+/// temp file `<dst>.tmp.<pid>.<tid>.<seq>` + `MoveFileExW`.
 pub fn atomicCopyFile(src_path: []const u8, dst_path: []const u8) !void {
+    try validatePath(dst_path);
     var src = try openReadNoFollow(src_path);
     defer close(&src);
 
     var tmp_buf = safety.BoundedBuf(512).init();
-    try tmp_buf.appendSlice(dst_path);
-    try tmp_buf.appendSlice(".tmp.");
+    var dst_tmp: Handle = Handle.invalid;
+    var attempt: usize = 0;
+    while (attempt < 16) : (attempt += 1) {
+        const seq = atomic_tmp_seq.fetchAdd(1, .monotonic);
+        tmp_buf.clear();
+        try tmp_buf.appendSlice(dst_path);
+        var suffix_buf: [64]u8 = undefined;
+        const suffix = std.fmt.bufPrint(&suffix_buf, ".tmp.{d}.{d}.{d}", .{
+            process.pid(),
+            process.tid(),
+            seq,
+        }) catch return error.BufferOverflow;
+        try tmp_buf.appendSlice(suffix);
 
-    var pid_str_buf: [16]u8 = undefined;
-    const pid_str = std.fmt.bufPrint(&pid_str_buf, "{d}", .{GetCurrentProcessId()}) catch return error.BufferOverflow;
-    try tmp_buf.appendSlice(pid_str);
+        dst_tmp = openWriteCreateExcl(tmp_buf.slice()) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+        break;
+    }
+    if (!dst_tmp.isValid()) return error.PathAlreadyExists;
 
     const tmp_path = tmp_buf.slice();
-    var dst_tmp = try openWriteCreate(tmp_path, 0o600);
     errdefer {
         close(&dst_tmp);
         unlink(tmp_path) catch {};
@@ -415,9 +497,11 @@ pub fn rename(old_path: []const u8, new_path: []const u8) !void {
 
 /// Lists non-dot entries in directory `path`.
 pub fn readDir(allocator: std.mem.Allocator, path: []const u8) ![]types.DirEntry {
+    try validatePath(path);
+
     var pattern_buf = safety.BoundedBuf(512).init();
     try pattern_buf.appendSlice(path);
-    if (path.len > 0 and path[path.len - 1] != '\\' and path[path.len - 1] != '/') {
+    if (path[path.len - 1] != '\\' and path[path.len - 1] != '/') {
         try pattern_buf.appendByte('\\');
     }
     try pattern_buf.appendByte('*');

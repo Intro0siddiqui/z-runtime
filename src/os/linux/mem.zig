@@ -13,7 +13,7 @@ pub const Error = error{
 
 /// Returns the OS virtual memory page size in bytes.
 pub fn pageSize() usize {
-    return std.heap.page_size_min;
+    return std.heap.pageSize();
 }
 
 /// Updates memory page protection on `[ptr, ptr + len)` via `mprotect`.

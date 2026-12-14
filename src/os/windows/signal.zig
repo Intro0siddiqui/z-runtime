@@ -1,4 +1,4 @@
-//! Windows crash exception handler backend using AddVectoredExceptionHandler.
+//! Windows crash exception handler backend using SetUnhandledExceptionFilter.
 
 const std = @import("std");
 const windows = std.os.windows;
@@ -31,12 +31,11 @@ const EXCEPTION_POINTERS = extern struct {
     ContextRecord: ?*anyopaque,
 };
 
-const VectoredHandlerFn = *const fn (*EXCEPTION_POINTERS) callconv(.winapi) i32;
+const UnhandledExceptionFilterFn = *const fn (*EXCEPTION_POINTERS) callconv(.winapi) i32;
 
-extern "kernel32" fn AddVectoredExceptionHandler(
-    First: u32,
-    Handler: VectoredHandlerFn,
-) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn SetUnhandledExceptionFilter(
+    lpTopLevelExceptionFilter: ?UnhandledExceptionFilterFn,
+) callconv(.winapi) ?UnhandledExceptionFilterFn;
 extern "kernel32" fn CreateFileW(
     lpFileName: [*:0]const u16,
     dwDesiredAccess: u32,
@@ -58,6 +57,8 @@ var g_log_path: safety.BoundedBuf(512) = safety.BoundedBuf(512).init();
 var g_log_path_w: [513]u16 = [_]u16{0} ** 513;
 var g_log_path_w_len: usize = 0;
 var g_installed = std.atomic.Value(bool).init(false);
+var g_ready = std.atomic.Value(bool).init(false);
+var g_in_handler = std.atomic.Value(bool).init(false);
 
 fn exceptionLabel(code: u32) ?[]const u8 {
     return switch (code) {
@@ -81,7 +82,10 @@ fn appendHexU64(buf: *safety.BoundedBuf(256), val: u64) void {
     }
 }
 
-fn vectoredCrashHandler(exc_ptrs: *EXCEPTION_POINTERS) callconv(.winapi) i32 {
+fn unhandledCrashFilter(exc_ptrs: *EXCEPTION_POINTERS) callconv(.winapi) i32 {
+    if (g_in_handler.swap(true, .acq_rel)) return EXCEPTION_CONTINUE_SEARCH;
+    defer g_in_handler.store(false, .release);
+
     const rec = exc_ptrs.ExceptionRecord orelse return EXCEPTION_CONTINUE_SEARCH;
     const label = exceptionLabel(rec.ExceptionCode) orelse return EXCEPTION_CONTINUE_SEARCH;
 
@@ -115,25 +119,29 @@ fn vectoredCrashHandler(exc_ptrs: *EXCEPTION_POINTERS) callconv(.winapi) i32 {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-/// Installs a Windows Vectored Exception Handler that records fatal crash headers to `log_path`.
+/// Installs a Windows Unhandled Exception Filter that records fatal crash headers to `log_path`.
 pub fn installCrashHandler(log_path: []const u8) !void {
-    var path_copy = try safety.BoundedBuf(512).fromSlice(log_path);
+    const path_copy = safety.BoundedBuf(512).fromCStrSlice(log_path) catch |err| switch (err) {
+        error.InvalidInput => return error.InvalidPath,
+        error.BufferOverflow => return error.PathTooLong,
+    };
     var wide_buf: [513]u16 = [_]u16{0} ** 513;
     const wide_len = try std.unicode.utf8ToUtf16Le(wide_buf[0..512], path_copy.slice());
     wide_buf[wide_len] = 0;
+
+    if (g_installed.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
+        return;
+    }
 
     g_log_path = path_copy;
     g_log_path_w = wide_buf;
     g_log_path_w_len = wide_len;
 
-    if (!g_installed.load(.acquire)) {
-        const handle = AddVectoredExceptionHandler(1, vectoredCrashHandler);
-        if (handle == null) return error.InstallCrashHandlerFailed;
-        g_installed.store(true, .release);
-    }
+    _ = SetUnhandledExceptionFilter(unhandledCrashFilter);
+    g_ready.store(true, .release);
 }
 
 /// Returns `true` if `installCrashHandler` has succeeded in this process.
 pub fn isCrashHandlerInstalled() bool {
-    return g_installed.load(.acquire);
+    return g_ready.load(.acquire);
 }

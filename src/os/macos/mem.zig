@@ -4,12 +4,16 @@ const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("../../types.zig");
 
-/// Returns the macOS virtual memory page size in bytes (16384 on aarch64, 4096 on x86_64).
+/// Returns the virtual memory page size in bytes (16384 on Darwin aarch64, 4096 on Darwin x86_64,
+/// or runtime `std.heap.pageSize()` on non-Darwin BSDs).
 pub fn pageSize() usize {
-    return switch (builtin.cpu.arch) {
-        .aarch64 => 16384,
-        else => 4096,
-    };
+    if (comptime builtin.os.tag.isDarwin()) {
+        return switch (builtin.cpu.arch) {
+            .aarch64 => 16384,
+            else => 4096,
+        };
+    }
+    return std.heap.pageSize();
 }
 
 /// Updates memory page protection on `[ptr, ptr + len)` via `std.c.mprotect`.

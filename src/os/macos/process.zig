@@ -1,8 +1,11 @@
 //! macOS/Darwin process identity & raw stdio implementation.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
-extern "c" fn pthread_threadid_np(thread: ?*anyopaque, thread_id: *u64) c_int;
+const darwin_pthread = if (builtin.os.tag.isDarwin()) struct {
+    extern "c" fn pthread_threadid_np(thread: ?*anyopaque, thread_id: *u64) c_int;
+} else struct {};
 
 /// Returns the current process ID.
 pub fn pid() u32 {
@@ -10,11 +13,14 @@ pub fn pid() u32 {
     return if (p < 0) 0 else @intCast(p);
 }
 
-/// Returns the current thread ID via `pthread_threadid_np`.
+/// Returns the current thread ID (`pthread_threadid_np` on Darwin, `std.Thread.getCurrentId()` on BSDs).
 pub fn tid() u64 {
-    var thread_id: u64 = 0;
-    _ = pthread_threadid_np(null, &thread_id);
-    return thread_id;
+    if (comptime builtin.os.tag.isDarwin()) {
+        var thread_id: u64 = 0;
+        _ = darwin_pthread.pthread_threadid_np(null, &thread_id);
+        return thread_id;
+    }
+    return @intCast(std.Thread.getCurrentId());
 }
 
 /// Formats the numeric UID into `buf` and returns the populated slice.

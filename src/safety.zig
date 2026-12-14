@@ -259,6 +259,15 @@ pub fn BoundedBuf(comptime capacity: usize) type {
             return self;
         }
 
+        /// Copies `src` into a NUL-terminated stack buffer while rejecting empty
+        /// inputs and embedded NUL bytes (`0x00`) to prevent C-string smuggling.
+        pub fn fromCStrSlice(src: []const u8) error{ BufferOverflow, InvalidInput }!Self {
+            if (src.len == 0 or std.mem.indexOfScalar(u8, src, 0) != null) {
+                return error.InvalidInput;
+            }
+            return Self.fromSlice(src);
+        }
+
         pub fn appendByte(self: *Self, b: u8) error{BufferOverflow}!void {
             if (self.len >= capacity) return error.BufferOverflow;
             self.data[self.len] = b;
@@ -317,10 +326,16 @@ fn safeScratchArgDiagnostic(comptime T: type) ?[]const u8 {
                 if (comptime pointerDiagnostic(ptr.child)) |msg| {
                     break :blk "mutable out-parameter '" ++ @typeName(T) ++ "' can capture scratch pointers (" ++ msg ++ ")";
                 }
+            } else {
+                if (comptime safeScratchArgDiagnostic(ptr.child)) |msg| {
+                    break :blk "const pointer '" ++ @typeName(T) ++ "' reaches unsafe scratch arg (" ++ msg ++ ")";
+                }
             }
             break :blk null;
         },
         .optional => |opt| safeScratchArgDiagnostic(opt.child),
+        .array => |arr| safeScratchArgDiagnostic(arr.child),
+        .error_union => |eu| safeScratchArgDiagnostic(eu.payload),
         .@"struct" => |st| {
             inline for (st.fields) |field| {
                 if (comptime safeScratchArgDiagnostic(field.type)) |msg| {
@@ -329,8 +344,21 @@ fn safeScratchArgDiagnostic(comptime T: type) ?[]const u8 {
             }
             return null;
         },
+        .@"union" => |un| {
+            inline for (un.fields) |field| {
+                if (comptime safeScratchArgDiagnostic(field.type)) |msg| {
+                    return "arg union field '" ++ field.name ++ "': " ++ msg;
+                }
+            }
+            return null;
+        },
         else => null,
     };
+}
+
+/// Returns `true` at comptime if `T` is safe to pass as an argument to `withScratch`.
+pub fn isSafeScratchArg(comptime T: type) bool {
+    return comptime safeScratchArgDiagnostic(T) == null;
 }
 
 /// Rule 5b: Runs `workFn(arena_allocator, args...)` inside a temporary arena
@@ -362,8 +390,25 @@ fn containsCPointer(comptime T: type) bool {
         .optional => |opt| containsCPointer(opt.child),
         .error_union => |eu| containsCPointer(eu.payload),
         .array => |arr| containsCPointer(arr.child),
+        .@"struct" => |st| {
+            inline for (st.fields) |field| {
+                if (containsCPointer(field.type)) return true;
+            }
+            return false;
+        },
+        .@"union" => |un| {
+            inline for (un.fields) |field| {
+                if (containsCPointer(field.type)) return true;
+            }
+            return false;
+        },
         else => false,
     };
+}
+
+/// Returns `true` at comptime if `T` directly or transitively contains a raw C pointer (`[*c]T`).
+pub fn hasCPointer(comptime T: type) bool {
+    return comptime containsCPointer(T);
 }
 
 /// Rule 6: Enforces at compile time that an OS backend module `Impl` exports
@@ -468,7 +513,18 @@ test "Rule 4: BoundedBuf prevents overflow and maintains null terminator" {
     try std.testing.expectEqualStrings("hello123", buf.slice());
 }
 
-test "Rule 5: withScratch executes safely and frees arena" {
+test "Rule 4b: BoundedBuf.fromCStrSlice rejects empty strings and embedded NULs" {
+    const ok = try BoundedBuf(16).fromCStrSlice("safe_path");
+    try std.testing.expectEqualStrings("safe_path", ok.slice());
+    try std.testing.expectEqual(@as(u8, 0), ok.sliceZ()[9]);
+
+    try std.testing.expectError(error.InvalidInput, BoundedBuf(16).fromCStrSlice(""));
+    try std.testing.expectError(error.InvalidInput, BoundedBuf(16).fromCStrSlice("abc\x00def"));
+    try std.testing.expectError(error.InvalidInput, BoundedBuf(16).fromCStrSlice("\x00"));
+    try std.testing.expectError(error.BufferOverflow, BoundedBuf(4).fromCStrSlice("toolong"));
+}
+
+test "Rule 5: withScratch executes safely and blocks nested escape vectors" {
     const Work = struct {
         fn sumLen(alloc: std.mem.Allocator, a: []const u8, b: []const u8) !usize {
             const joined = try std.mem.concat(alloc, u8, &.{ a, b });
@@ -477,9 +533,26 @@ test "Rule 5: withScratch executes safely and frees arena" {
     };
     const total = try withScratch(std.testing.allocator, Work.sumLen, .{ "zawra", "-rt" });
     try std.testing.expectEqual(@as(usize, 8), total);
+
+    // Safe arguments
+    try std.testing.expect(isSafeScratchArg([]const u8));
+    try std.testing.expect(isSafeScratchArg(*const u32));
+    try std.testing.expect(isSafeScratchArg([4]u32));
+    try std.testing.expect(isSafeScratchArg(union(enum) { a: u32, b: []const u8 }));
+    try std.testing.expect(isSafeScratchArg(anyerror!u64));
+
+    // Unsafe arguments that previously bypassed Rule 5
+    const BoxWithMutOut = struct { out: *[]const u8 };
+    const UnionWithMutOut = union(enum) { safe: u32, out: *[]const u8 };
+    try std.testing.expect(!isSafeScratchArg(*const BoxWithMutOut));
+    try std.testing.expect(!isSafeScratchArg([]const *[]const u8));
+    try std.testing.expect(!isSafeScratchArg(*const std.mem.Allocator));
+    try std.testing.expect(!isSafeScratchArg([2]*[]const u8));
+    try std.testing.expect(!isSafeScratchArg(UnionWithMutOut));
+    try std.testing.expect(!isSafeScratchArg(anyerror!*[]const u8));
 }
 
-test "Rule 6 & 7: verifyBackend and page-alignment checks" {
+test "Rule 6 & 7: verifyBackend, nested C-pointer detection, and page-alignment checks" {
     const MockBackend = struct {
         pub fn ping(x: u32) u32 {
             return x + 1;
@@ -490,4 +563,13 @@ test "Rule 6 & 7: verifyBackend and page-alignment checks" {
         assertPageAlignedPtr([*]align(4096) u8);
     }
     try std.testing.expectEqual(@as(u32, 2), MockBackend.ping(1));
+
+    const StructWithCPtr = struct { raw: [*c]u8 };
+    const UnionWithCPtr = union { raw: [*c]const u8, count: usize };
+    const SafeStruct = struct { ptr: ?*anyopaque, len: usize };
+    try std.testing.expect(hasCPointer([*c]u8));
+    try std.testing.expect(hasCPointer(StructWithCPtr));
+    try std.testing.expect(hasCPointer(UnionWithCPtr));
+    try std.testing.expect(hasCPointer(?StructWithCPtr));
+    try std.testing.expect(!hasCPointer(SafeStruct));
 }
