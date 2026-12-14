@@ -59,12 +59,15 @@ fn hexNibble(ch: u8) ?u8 {
 }
 
 /// Pure-Zig RFC 8089 `file://` URI decoder.
-/// Supports `file:///...` and `file://localhost/...`, percent-decodes `%XX`,
-/// and rejects non-`file://` schemes, non-local authorities, invalid escapes,
-/// and embedded NUL (`%00` or literal `\x00`) bytes.
+/// Supports `file:///...` and `file://localhost/...` (case-insensitive scheme and host),
+/// percent-decodes `%XX`, and rejects non-`file://` schemes, non-local authorities,
+/// unencoded query/fragment delimiters (`?` / `#`), invalid escapes, and embedded NUL
+/// (`%00` or literal `\x00`) bytes.
 pub fn percentDecodeFileUri(allocator: std.mem.Allocator, uri: []const u8) UriDecodeError![]u8 {
     const scheme = "file://";
-    if (!std.mem.startsWith(u8, uri, scheme)) return error.InvalidUri;
+    if (uri.len < scheme.len or !std.ascii.eqlIgnoreCase(uri[0..scheme.len], scheme)) {
+        return error.InvalidUri;
+    }
 
     const rest = uri[scheme.len..];
     const path_part: []const u8 = blk: {
@@ -77,6 +80,8 @@ pub fn percentDecodeFileUri(allocator: std.mem.Allocator, uri: []const u8) UriDe
         }
         return error.InvalidUri;
     };
+
+    if (std.mem.indexOfAny(u8, path_part, "?#") != null) return error.InvalidUri;
 
     var out = try allocator.alloc(u8, path_part.len);
     errdefer allocator.free(out);
@@ -118,6 +123,18 @@ test "dialog: percentDecodeFileUri valid and invalid cases" {
         try std.testing.expectEqualStrings("/home/user/My Documents/hello world.txt", p);
     }
 
+    // Uppercase and mixed-case FILE:// scheme (RFC 3986/8089 case-insensitive)
+    {
+        const p = try percentDecodeFileUri(alloc, "FILE:///tmp/UpperCase%20Scheme.txt");
+        defer alloc.free(p);
+        try std.testing.expectEqualStrings("/tmp/UpperCase Scheme.txt", p);
+    }
+    {
+        const p = try percentDecodeFileUri(alloc, "FiLe://LOCALHOST/etc/hosts");
+        defer alloc.free(p);
+        try std.testing.expectEqualStrings("/etc/hosts", p);
+    }
+
     // UTF-8 percent-encoded bytes ("café.txt" -> %C3%A9)
     {
         const p = try percentDecodeFileUri(alloc, "file:///tmp/caf%C3%A9%20%E2%9C%93.txt");
@@ -136,6 +153,17 @@ test "dialog: percentDecodeFileUri valid and invalid cases" {
         defer alloc.free(p);
         try std.testing.expectEqualStrings("/etc/hosts", p);
     }
+
+    // Percent-encoded '?' (%3F) and '#' (%23) are valid filename characters
+    {
+        const p = try percentDecodeFileUri(alloc, "file:///tmp/a%3Fb%23c.txt");
+        defer alloc.free(p);
+        try std.testing.expectEqualStrings("/tmp/a?b#c.txt", p);
+    }
+
+    // Reject unencoded query (?query) and fragment (#fragment)
+    try std.testing.expectError(error.InvalidUri, percentDecodeFileUri(alloc, "file:///tmp/a.txt?query=1"));
+    try std.testing.expectError(error.InvalidUri, percentDecodeFileUri(alloc, "file:///tmp/a.txt#frag"));
 
     // Reject invalid escapes
     try std.testing.expectError(error.InvalidPercentEncoding, percentDecodeFileUri(alloc, "file:///tmp/bad%ZZfile"));

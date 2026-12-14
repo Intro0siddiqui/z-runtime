@@ -3,6 +3,7 @@
 const std = @import("std");
 const windows = std.os.windows;
 const types = @import("../../types.zig");
+const time = @import("../../time.zig");
 
 const STD_OUTPUT_HANDLE: u32 = @bitCast(@as(i32, -11));
 const STD_ERROR_HANDLE: u32 = @bitCast(@as(i32, -12));
@@ -52,7 +53,19 @@ pub const Error = error{
     WriteZero,
     InputOutput,
     EndOfStream,
+    TimedOut,
 };
+
+fn decodeWindowsHandle(raw_handle: i64) Error!windows.HANDLE {
+    if (raw_handle == 0 or raw_handle == -1) return error.BadFileDescriptor;
+    const raw_u64: u64 = @bitCast(raw_handle);
+    if (raw_u64 > std.math.maxInt(usize)) return error.BadFileDescriptor;
+    const handle_int: usize = @intCast(raw_u64);
+    if (handle_int == 0) return error.BadFileDescriptor;
+    const handle: windows.HANDLE = @ptrFromInt(handle_int);
+    if (handle == windows.INVALID_HANDLE_VALUE) return error.BadFileDescriptor;
+    return handle;
+}
 
 /// Returns the current Windows process ID.
 pub fn pid() u32 {
@@ -112,18 +125,17 @@ pub fn writeStderr(bytes: []const u8) Error!void {
 }
 
 /// Polls a Windows pipe `HANDLE` using `PeekNamedPipe` + `ReadFile`, sleeping in
-/// bounded slices up to `timeout_ms` when `timeout_ms > 0`.
+/// bounded slices up to a monotonic deadline when `timeout_ms > 0`.
 pub fn pollReadPipe(raw_handle: i64, buf: []u8, timeout_ms: i32) Error!types.PipePollResult {
-    if (raw_handle == 0 or raw_handle == -1) return error.BadFileDescriptor;
+    const handle = try decodeWindowsHandle(raw_handle);
     if (timeout_ms < 0) return error.InvalidArgument;
     if (buf.len == 0) return error.InvalidArgument;
 
-    const handle_int: usize = @truncate(@as(u64, @bitCast(raw_handle)));
-    const handle: windows.HANDLE = @ptrFromInt(handle_int);
-    if (handle == windows.INVALID_HANDLE_VALUE) return error.BadFileDescriptor;
-
-    const budget_ms: u32 = @intCast(timeout_ms);
-    var elapsed_ms: u32 = 0;
+    const start_ns = if (timeout_ms > 0) time.monotonicNs() else 0;
+    const deadline_ns = if (timeout_ms > 0)
+        start_ns +| (@as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms)
+    else
+        0;
 
     while (true) {
         var avail: u32 = 0;
@@ -151,36 +163,50 @@ pub fn pollReadPipe(raw_handle: i64, buf: []u8, timeout_ms: i32) Error!types.Pip
             return .{ .state = .ready, .bytes_read = @as(usize, bytes_read) };
         }
 
-        if (elapsed_ms >= budget_ms) {
+        if (timeout_ms == 0) {
             return .{ .state = .pending, .bytes_read = 0 };
         }
-        const slice_ms: u32 = @min(@as(u32, 5), budget_ms - elapsed_ms);
+        const now = time.monotonicNs();
+        if (now >= deadline_ns) {
+            return .{ .state = .pending, .bytes_read = 0 };
+        }
+        const rem_ns = deadline_ns - now;
+        const rem_ms = (rem_ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+        const slice_ms: u32 = @intCast(@min(@as(u64, 5), rem_ms));
         Sleep(slice_ms);
-        elapsed_ms += slice_ms;
     }
 }
 
 /// Polls a supervisor exit-status pipe for a 4-byte Windows exit code (`u32`).
-/// Returns `null` when pending, `error.EndOfStream` on EOF/short read, or the decoded `ExitStatus`.
+/// Returns `null` when pending, `error.EndOfStream` on EOF, `error.TimedOut` on partial
+/// read timeout, or the decoded `ExitStatus`.
 pub fn pollChildExitPipe(raw_handle: i64, timeout_ms: i32) Error!?types.ExitStatus {
-    if (raw_handle == 0 or raw_handle == -1) return error.BadFileDescriptor;
+    _ = try decodeWindowsHandle(raw_handle);
     if (timeout_ms < 0) return error.InvalidArgument;
 
-    var raw_bytes: [4]u8 = undefined;
-    const first = try pollReadPipe(raw_handle, &raw_bytes, timeout_ms);
-    switch (first.state) {
-        .pending => return null,
-        .eof => return error.EndOfStream,
-        .ready => {},
-    }
+    const start_ns = time.monotonicNs();
+    const deadline_ns = start_ns +| (@as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms);
 
-    var total: usize = first.bytes_read;
-    const follow_timeout: i32 = if (timeout_ms > 0) timeout_ms else 50;
-    while (total < raw_bytes.len) {
-        const next = try pollReadPipe(raw_handle, raw_bytes[total..], follow_timeout);
-        switch (next.state) {
-            .ready => total += next.bytes_read,
-            .eof, .pending => return error.EndOfStream,
+    var raw_bytes: [4]u8 = undefined;
+    var got: usize = 0;
+
+    while (got < raw_bytes.len) {
+        const remaining_ms: i32 = if (timeout_ms == 0) 0 else blk: {
+            const now = time.monotonicNs();
+            if (now >= deadline_ns) break :blk 0;
+            const rem_ns = deadline_ns - now;
+            const rem_ms = (rem_ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+            break :blk @intCast(@min(rem_ms, @as(u64, std.math.maxInt(i32))));
+        };
+
+        const res = try pollReadPipe(raw_handle, raw_bytes[got..], remaining_ms);
+        switch (res.state) {
+            .ready => got += res.bytes_read,
+            .eof => return error.EndOfStream,
+            .pending => {
+                if (got == 0) return null;
+                return error.TimedOut;
+            },
         }
     }
 

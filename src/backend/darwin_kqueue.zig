@@ -53,6 +53,7 @@ pub const Backend = struct {
     }
 
     pub fn addFd(self: *Backend, fd: i32, token: u64, interest: EventMask) !void {
+        if (fd < 0) return error.InvalidFd;
         try self.tokens.put(self.allocator, fd, token);
         errdefer _ = self.tokens.remove(fd);
 
@@ -88,11 +89,13 @@ pub const Backend = struct {
     }
 
     pub fn modFd(self: *Backend, fd: i32, token: u64, interest: EventMask) !void {
+        if (fd < 0) return error.InvalidFd;
         _ = self.removeFd(fd) catch {};
         try self.addFd(fd, token, interest);
     }
 
     pub fn removeFd(self: *Backend, fd: i32) !void {
+        if (fd < 0) return error.InvalidFd;
         _ = self.tokens.remove(fd);
         var changes = [2]std.c.Kevent{
             .{

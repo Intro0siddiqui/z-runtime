@@ -75,6 +75,7 @@ const GioApi = struct {
     // GIO D-Bus & GObject
     g_bus_get_sync: *const fn (c_int, ?*anyopaque, *?*GError) callconv(.c) ?*GDBusConnection,
     g_dbus_connection_get_unique_name: *const fn (*GDBusConnection) callconv(.c) ?[*:0]const u8,
+    g_dbus_connection_is_closed: *const fn (*GDBusConnection) callconv(.c) c_int,
     g_dbus_connection_signal_subscribe: *const fn (
         *GDBusConnection,
         ?[*:0]const u8,
@@ -144,6 +145,7 @@ const GioApi = struct {
 
             .g_bus_get_sync = gio_lib.lookup(*const fn (c_int, ?*anyopaque, *?*GError) callconv(.c) ?*GDBusConnection, "g_bus_get_sync") orelse return error.Unsupported,
             .g_dbus_connection_get_unique_name = gio_lib.lookup(*const fn (*GDBusConnection) callconv(.c) ?[*:0]const u8, "g_dbus_connection_get_unique_name") orelse return error.Unsupported,
+            .g_dbus_connection_is_closed = gio_lib.lookup(*const fn (*GDBusConnection) callconv(.c) c_int, "g_dbus_connection_is_closed") orelse return error.Unsupported,
             .g_dbus_connection_signal_subscribe = gio_lib.lookup(*const fn (
                 *GDBusConnection,
                 ?[*:0]const u8,
@@ -191,6 +193,33 @@ const PortalResponseState = struct {
     oom: bool = false,
     paths: std.ArrayList([]u8) = .empty,
 };
+
+fn onNameOwnerChanged(
+    _: ?*GDBusConnection,
+    _: ?[*:0]const u8,
+    _: ?[*:0]const u8,
+    _: ?[*:0]const u8,
+    _: ?[*:0]const u8,
+    parameters: ?*GVariant,
+    user_data: ?*anyopaque,
+) callconv(.c) void {
+    const raw_ud = user_data orelse return;
+    const state: *PortalResponseState = @ptrCast(@alignCast(raw_ud));
+    const params = parameters orelse return;
+    const api = state.api;
+
+    // org.freedesktop.DBus::NameOwnerChanged signature: (name: s, old_owner: s, new_owner: s)
+    if (api.g_variant_n_children(params) < 3) return;
+    const new_owner_v = api.g_variant_get_child_value(params, 2) orelse return;
+    defer api.g_variant_unref(new_owner_v);
+
+    var new_owner_len: usize = 0;
+    _ = api.g_variant_get_string(new_owner_v, &new_owner_len) orelse return;
+    if (new_owner_len == 0) {
+        state.failed = true;
+        state.done = true;
+    }
+}
 
 fn onPortalResponse(
     _: ?*GDBusConnection,
@@ -303,9 +332,13 @@ fn addDictBoolEntry(api: *const GioApi, builder: *GVariantBuilder, key: [*:0]con
 }
 
 pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Error!dialog.OpenFileResult {
-    if (std.mem.indexOfScalar(u8, opts.title, 0) != null) return error.InvalidInput;
+    if (std.mem.indexOfScalar(u8, opts.title, 0) != null or !std.unicode.utf8ValidateSlice(opts.title)) {
+        return error.InvalidInput;
+    }
     if (opts.parent_window) |pw| {
-        if (std.mem.indexOfScalar(u8, pw, 0) != null) return error.InvalidInput;
+        if (std.mem.indexOfScalar(u8, pw, 0) != null or !std.unicode.utf8ValidateSlice(pw)) {
+            return error.InvalidInput;
+        }
     }
 
     var api = try GioApi.load();
@@ -333,19 +366,19 @@ pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Erro
     if (unique_name.len == 0) return error.Unsupported;
 
     // Sanitize sender name: strip leading ':' and replace '.' with '_'.
-    var sender_buf: [128]u8 = undefined;
-    var sender_len: usize = 0;
+    var sender_buf: [256]u8 = undefined;
     const start_idx: usize = if (unique_name[0] == ':') 1 else 0;
-    for (unique_name[start_idx..]) |ch| {
-        if (sender_len >= sender_buf.len) break;
-        sender_buf[sender_len] = if (ch == '.') '_' else ch;
-        sender_len += 1;
+    const sender_src = unique_name[start_idx..];
+    if (sender_src.len > sender_buf.len) return error.PortalFailed;
+    for (sender_src, 0..) |ch, i| {
+        sender_buf[i] = if (ch == '.') '_' else ch;
     }
+    const sender_len = sender_src.len;
 
     var token_buf: [64]u8 = undefined;
     const token = std.fmt.bufPrintZ(&token_buf, "zrt_{d}_{d}", .{ process.pid(), time.monotonicNs() }) catch return error.PortalFailed;
 
-    var req_path_buf: [256]u8 = undefined;
+    var req_path_buf: [512]u8 = undefined;
     const expected_req_path = std.fmt.bufPrintZ(
         &req_path_buf,
         "/org/freedesktop/portal/desktop/request/{s}/{s}",
@@ -373,7 +406,29 @@ pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Erro
         @ptrCast(&state),
         null,
     );
+    if (sub_id == 0) return error.PortalFailed;
     defer if (sub_id != 0) api.g_dbus_connection_signal_unsubscribe(conn, sub_id);
+
+    const owner_sub_id = api.g_dbus_connection_signal_subscribe(
+        conn,
+        "org.freedesktop.DBus",
+        "org.freedesktop.DBus",
+        "NameOwnerChanged",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.portal.Desktop",
+        0,
+        onNameOwnerChanged,
+        @ptrCast(&state),
+        null,
+    );
+    if (owner_sub_id == 0) return error.PortalFailed;
+    defer api.g_dbus_connection_signal_unsubscribe(conn, owner_sub_id);
+
+    // Allocate C strings before building GVariant options so options_v cannot leak on OOM.
+    const parent_z = try allocator.dupeZ(u8, opts.parent_window orelse "");
+    defer allocator.free(parent_z);
+    const title_z = try allocator.dupeZ(u8, opts.title);
+    defer allocator.free(title_z);
 
     // Build parameters tuple: (parent_window: s, title: s, options: a{sv})
     const dict_type = api.g_variant_type_new("a{sv}") orelse return error.OutOfMemory;
@@ -386,11 +441,6 @@ pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Erro
     try addDictBoolEntry(&api, &builder, "directory", opts.directory);
 
     const options_v = api.g_variant_builder_end(&builder) orelse return error.OutOfMemory;
-
-    const parent_z = try allocator.dupeZ(u8, opts.parent_window orelse "");
-    defer allocator.free(parent_z);
-    const title_z = try allocator.dupeZ(u8, opts.title);
-    defer allocator.free(title_z);
 
     const parent_v = api.g_variant_new_string(parent_z.ptr) orelse {
         api.g_variant_unref(options_v);
@@ -454,12 +504,17 @@ pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Erro
                         @ptrCast(&state),
                         null,
                     );
+                    if (sub_id == 0) return error.PortalFailed;
                 }
             }
         }
     }
 
     while (!state.done) {
+        if (api.g_dbus_connection_is_closed(conn) != 0) {
+            state.failed = true;
+            break;
+        }
         _ = api.g_main_context_iteration(ctx, 1);
     }
 

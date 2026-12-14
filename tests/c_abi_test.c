@@ -218,6 +218,35 @@ static void test_exit_pipe_and_dialog(void) {
     const char *bad_scheme = "https://example.com/a";
     assert(zrt_dialog_decode_file_uri(bad_scheme, strlen(bad_scheme), ubuf, sizeof(ubuf), &ulen) == ZRT_ERR_INVALID_ARG);
 
+    /* Uppercase FILE:// scheme and unencoded ?query / #fragment rejection */
+    const char *upper_uri = "FILE:///tmp/Upper%20File.txt";
+    assert(zrt_dialog_decode_file_uri(upper_uri, strlen(upper_uri), ubuf, sizeof(ubuf), &ulen) == ZRT_OK);
+    assert(strcmp(ubuf, "/tmp/Upper File.txt") == 0);
+
+    const char *query_uri = "file:///tmp/a.txt?foo=bar";
+    assert(zrt_dialog_decode_file_uri(query_uri, strlen(query_uri), ubuf, sizeof(ubuf), &ulen) == ZRT_ERR_INVALID_ARG);
+
+    const char *frag_uri = "file:///tmp/a.txt#section";
+    assert(zrt_dialog_decode_file_uri(frag_uri, strlen(frag_uri), ubuf, sizeof(ubuf), &ulen) == ZRT_ERR_INVALID_ARG);
+
+    /* zrt_dialog_open_file single-shot guard: NULL/0 buffer rejected without opening UI */
+    bool cancelled = true;
+    ulen = 99u;
+    assert(zrt_dialog_open_file(NULL, 0, false, false, NULL, 0, &ulen, &cancelled) == ZRT_ERR_INVALID_ARG);
+    assert(ulen == 0u);
+    assert(!cancelled);
+    assert(zrt_dialog_open_file(NULL, 0, false, false, ubuf, 0, &ulen, &cancelled) == ZRT_ERR_INVALID_ARG);
+
+    /* zr_loop negative fd and NULL out_events with max_events > 0 guards */
+    ZrLoop *loop = zr_loop_create();
+    assert(loop != NULL);
+    assert(!zr_loop_add_fd(loop, -1, 1u, ZR_EVENT_READABLE));
+    assert(!zr_loop_mod_fd(loop, -1, 1u, ZR_EVENT_READABLE));
+    assert(!zr_loop_remove_fd(loop, -1));
+    assert(zr_loop_poll(loop, NULL, 16u, 0) == -1);
+    assert(zr_loop_poll(loop, NULL, 0u, 0) == 0);
+    zr_loop_destroy(loop);
+
 #ifndef _WIN32
     /* Real POSIX pipe test for zrt_process_poll_exit_pipe */
     int fds[2] = { -1, -1 };

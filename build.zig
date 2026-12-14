@@ -3,7 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const build_shared = b.option(bool, "shared", "Also build a shared library (libz_runtime.so/.dylib/.dll)") orelse false;
+    const build_shared = b.option(bool, "shared", "Also build a shared library (libz_runtime.so/.dylib/z_runtime_shared.dll)") orelse false;
 
     const mod = b.addModule("z-runtime", .{
         .root_source_file = b.path("src/root.zig"),
@@ -22,9 +22,10 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(static_lib);
 
     if (build_shared) {
+        const is_windows = target.result.os.tag == .windows;
         const shared_lib = b.addLibrary(.{
             .linkage = .dynamic,
-            .name = "z_runtime",
+            .name = if (is_windows) "z_runtime_shared" else "z_runtime",
             .root_module = b.createModule(.{
                 .root_source_file = b.path("src/root.zig"),
                 .target = target,

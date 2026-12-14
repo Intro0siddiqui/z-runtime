@@ -320,7 +320,11 @@ ZRT_API int32_t zrt_dialog_decode_file_uri(const char *uri_ptr, size_t uri_len,
                                            char *out_buf, size_t out_cap, size_t *out_len);
 
 /*
- * Opens the platform native file/directory picker dialog.
+ * Opens the platform native file/directory picker dialog (single-shot semantics).
+ * `out_buf` MUST be non-NULL and `out_cap` MUST be > 0; passing NULL or 0
+ * immediately returns ZRT_ERR_INVALID_ARG without opening the modal UI.
+ * Callers should provide a sufficiently large buffer (e.g. 4096+ bytes) in a
+ * single call rather than probing with NULL, as each call opens the native dialog.
  * Writes NUL-separated UTF-8 paths with a trailing NUL into `out_buf` and the
  * total byte length excluding the final NUL into `*out_len`.
  * Sets `*out_cancelled` (if non-NULL) to true when the user cancels.

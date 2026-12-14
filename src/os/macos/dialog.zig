@@ -17,6 +17,7 @@ const SelRegisterNameFn = *const fn ([*:0]const u8) callconv(.c) ?*anyopaque;
 const MsgSend0 = *const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque;
 const MsgSendVoid = *const fn (?*anyopaque, ?*anyopaque) callconv(.c) void;
 const MsgSendBool = *const fn (?*anyopaque, ?*anyopaque, i8) callconv(.c) void;
+const MsgSendRetBool = *const fn (?*anyopaque, ?*anyopaque) callconv(.c) i8;
 const MsgSendPtr = *const fn (?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.c) void;
 const MsgSendStr = *const fn (?*anyopaque, ?*anyopaque, [*:0]const u8) callconv(.c) ?*anyopaque;
 const MsgSendModal = *const fn (?*anyopaque, ?*anyopaque) callconv(.c) isize;
@@ -42,12 +43,20 @@ pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Erro
     const send0: MsgSend0 = @ptrCast(@alignCast(msg_send_raw));
     const sendVoid: MsgSendVoid = @ptrCast(@alignCast(msg_send_raw));
     const sendBool: MsgSendBool = @ptrCast(@alignCast(msg_send_raw));
+    const sendRetBool: MsgSendRetBool = @ptrCast(@alignCast(msg_send_raw));
     const sendPtr: MsgSendPtr = @ptrCast(@alignCast(msg_send_raw));
     const sendStr: MsgSendStr = @ptrCast(@alignCast(msg_send_raw));
     const sendModal: MsgSendModal = @ptrCast(@alignCast(msg_send_raw));
     const sendUsize: MsgSendUsize = @ptrCast(@alignCast(msg_send_raw));
     const sendAtIndex: MsgSendAtIndex = @ptrCast(@alignCast(msg_send_raw));
     const sendCStr: MsgSendCStr = @ptrCast(@alignCast(msg_send_raw));
+
+    // AppKit UI must only be invoked on the main thread.
+    const cls_thread = objc_getClass("NSThread") orelse return error.Unsupported;
+    const sel_isMainThread = sel_registerName("isMainThread") orelse return error.Unsupported;
+    if (sendRetBool(cls_thread, sel_isMainThread) == 0) {
+        return error.Unsupported;
+    }
 
     const cls_pool = objc_getClass("NSAutoreleasePool") orelse return error.Unsupported;
     const sel_alloc = sel_registerName("alloc") orelse return error.Unsupported;
@@ -57,6 +66,11 @@ pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Erro
     const pool_alloc = send0(cls_pool, sel_alloc) orelse return error.OutOfMemory;
     const pool = send0(pool_alloc, sel_init) orelse return error.OutOfMemory;
     defer sendVoid(pool, sel_drain);
+
+    // Ensure NSApplication is initialized before creating NSOpenPanel.
+    const cls_app = objc_getClass("NSApplication") orelse return error.Unsupported;
+    const sel_sharedApp = sel_registerName("sharedApplication") orelse return error.Unsupported;
+    _ = send0(cls_app, sel_sharedApp) orelse return error.Unsupported;
 
     const cls_panel = objc_getClass("NSOpenPanel") orelse return error.Unsupported;
     const cls_string = objc_getClass("NSString") orelse return error.Unsupported;

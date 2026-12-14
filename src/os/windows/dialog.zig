@@ -9,6 +9,8 @@ pub const Error = error{
     Unsupported,
     InvalidInput,
     OutOfMemory,
+    BufferOverflow,
+    DialogFailed,
 };
 
 const OFN_EXPLORER: u32 = 0x00080000;
@@ -16,6 +18,8 @@ const OFN_FILEMUSTEXIST: u32 = 0x00001000;
 const OFN_PATHMUSTEXIST: u32 = 0x00000800;
 const OFN_NOCHANGEDIR: u32 = 0x00000008;
 const OFN_ALLOWMULTISELECT: u32 = 0x00000200;
+
+const FNERR_BUFFERTOOSMALL: u32 = 0x3003;
 
 const OPENFILENAMEW = extern struct {
     lStructSize: u32,
@@ -44,6 +48,7 @@ const OPENFILENAMEW = extern struct {
 };
 
 const GetOpenFileNameWFn = *const fn (*OPENFILENAMEW) callconv(.winapi) c_int;
+const CommDlgExtendedErrorFn = *const fn () callconv(.winapi) u32;
 
 /// Parses a `GetOpenFileNameW` (`OFN_EXPLORER`) UTF-16LE output buffer into owned UTF-8 paths.
 /// Supports both single selection (`"C:\\dir\\file.txt\0\0"`) and multi-selection
@@ -55,11 +60,13 @@ pub fn parseOpenFileNameMultiSelectW(allocator: std.mem.Allocator, buf: []const 
 
     const first_end = std.mem.indexOfScalar(u16, buf, 0) orelse buf.len;
     const first_utf8 = try std.unicode.utf16LeToUtf8Alloc(allocator, buf[0..first_end]);
-    errdefer allocator.free(first_utf8);
 
     // Single selection: immediately followed by end of buffer or a second NUL.
     if (first_end + 1 >= buf.len or buf[first_end + 1] == 0) {
-        var res = try allocator.alloc([]u8, 1);
+        var res = allocator.alloc([]u8, 1) catch |err| {
+            allocator.free(first_utf8);
+            return err;
+        };
         res[0] = first_utf8;
         return res;
     }
@@ -102,6 +109,7 @@ pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Erro
     defer comdlg.close();
 
     const get_open_file_name = comdlg.lookup(GetOpenFileNameWFn, "GetOpenFileNameW") orelse return error.Unsupported;
+    const comm_dlg_extended_error = comdlg.lookup(CommDlgExtendedErrorFn, "CommDlgExtendedError") orelse return error.Unsupported;
 
     const title_w = std.unicode.utf8ToUtf16LeAllocZ(allocator, opts.title) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -126,7 +134,12 @@ pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Erro
     };
 
     if (get_open_file_name(&ofn) == 0) {
-        return .{ .cancelled = true, .paths = &.{} };
+        const ext_err = comm_dlg_extended_error();
+        return switch (ext_err) {
+            0 => .{ .cancelled = true, .paths = &.{} },
+            FNERR_BUFFERTOOSMALL => error.BufferOverflow,
+            else => error.DialogFailed,
+        };
     }
 
     const paths = parseOpenFileNameMultiSelectW(allocator, file_buf) catch |err| switch (err) {

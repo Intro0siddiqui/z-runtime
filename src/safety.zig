@@ -384,26 +384,43 @@ pub fn withScratch(
 // Rule 6: Comptime OS Backend Contract & No-C-Pointer-Leak Verification
 // ============================================================================
 
-fn containsCPointer(comptime T: type) bool {
+fn containsCPointerDepth(comptime T: type, comptime depth: usize) bool {
+    if (depth == 0) return false;
     return switch (@typeInfo(T)) {
-        .pointer => |p| p.size == .c or containsCPointer(p.child),
-        .optional => |opt| containsCPointer(opt.child),
-        .error_union => |eu| containsCPointer(eu.payload),
-        .array => |arr| containsCPointer(arr.child),
+        .pointer => |p| p.size == .c or containsCPointerDepth(p.child, depth - 1),
+        .optional => |opt| containsCPointerDepth(opt.child, depth - 1),
+        .error_union => |eu| containsCPointerDepth(eu.payload, depth - 1),
+        .array => |arr| containsCPointerDepth(arr.child, depth - 1),
+        .vector => |vec| containsCPointerDepth(vec.child, depth - 1),
+        .@"fn" => |fn_info| {
+            if (fn_info.return_type) |ret_t| {
+                if (containsCPointerDepth(ret_t, depth - 1)) return true;
+            }
+            inline for (fn_info.params) |param| {
+                if (param.type) |param_t| {
+                    if (containsCPointerDepth(param_t, depth - 1)) return true;
+                }
+            }
+            return false;
+        },
         .@"struct" => |st| {
             inline for (st.fields) |field| {
-                if (containsCPointer(field.type)) return true;
+                if (containsCPointerDepth(field.type, depth - 1)) return true;
             }
             return false;
         },
         .@"union" => |un| {
             inline for (un.fields) |field| {
-                if (containsCPointer(field.type)) return true;
+                if (containsCPointerDepth(field.type, depth - 1)) return true;
             }
             return false;
         },
         else => false,
     };
+}
+
+fn containsCPointer(comptime T: type) bool {
+    return containsCPointerDepth(T, 16);
 }
 
 /// Returns `true` at comptime if `T` directly or transitively contains a raw C pointer (`[*c]T`).
@@ -420,6 +437,7 @@ pub fn verifyBackend(
     comptime required_decls: []const []const u8,
 ) void {
     comptime {
+        @setEvalBranchQuota(50_000);
         for (required_decls) |decl_name| {
             if (!@hasDecl(Impl, decl_name)) {
                 @compileError(std.fmt.comptimePrint(
@@ -459,6 +477,7 @@ pub fn verifyBackend(
 /// C pointer (`[*c]T`).
 pub fn verifyModule(comptime module_name: []const u8, comptime Mod: type) void {
     comptime {
+        @setEvalBranchQuota(50_000);
         for (@typeInfo(Mod).@"struct".decls) |decl| {
             const field_val = @field(Mod, decl.name);
             const FieldT = @TypeOf(field_val);
@@ -607,9 +626,18 @@ test "Rule 6 & 7: verifyBackend, nested C-pointer detection, and page-alignment 
     const StructWithCPtr = struct { raw: [*c]u8 };
     const UnionWithCPtr = union { raw: [*c]const u8, count: usize };
     const SafeStruct = struct { ptr: ?*anyopaque, len: usize };
+    const FnPtrWithCParam = *const fn ([*c]u8) callconv(.c) void;
+    const FnPtrWithCRet = *const fn (usize) callconv(.c) [*c]const u8;
+    const SafeFnPtr = *const fn (?*anyopaque, usize) callconv(.c) void;
     try std.testing.expect(hasCPointer([*c]u8));
     try std.testing.expect(hasCPointer(StructWithCPtr));
     try std.testing.expect(hasCPointer(UnionWithCPtr));
     try std.testing.expect(hasCPointer(?StructWithCPtr));
+    try std.testing.expect(hasCPointer(FnPtrWithCParam));
+    try std.testing.expect(hasCPointer(FnPtrWithCRet));
+    try std.testing.expect(hasCPointer(?FnPtrWithCParam));
+    try std.testing.expect(hasCPointer(@Vector(2, [*c]u8)));
     try std.testing.expect(!hasCPointer(SafeStruct));
+    try std.testing.expect(!hasCPointer(SafeFnPtr));
+    try std.testing.expect(!hasCPointer(@Vector(4, u32)));
 }

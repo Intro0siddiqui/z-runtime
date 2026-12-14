@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("../../types.zig");
+const time = @import("../../time.zig");
 
 const darwin_pthread = if (builtin.os.tag.isDarwin()) struct {
     extern "c" fn pthread_threadid_np(thread: ?*anyopaque, thread_id: *u64) c_int;
@@ -14,6 +15,7 @@ pub const Error = error{
     WriteFailed,
     InputOutput,
     EndOfStream,
+    TimedOut,
     Unexpected,
 };
 
@@ -77,8 +79,22 @@ pub fn pollReadPipe(raw_handle: i64, buf: []u8, timeout_ms: i32) Error!types.Pip
         .revents = 0,
     }};
 
+    const start_ns = if (timeout_ms > 0) time.monotonicNs() else 0;
+    const deadline_ns = if (timeout_ms > 0)
+        start_ns +| (@as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms)
+    else
+        0;
+
     while (true) {
-        const rc = std.c.poll(&pfd, 1, timeout_ms);
+        const poll_timeout: i32 = if (timeout_ms == 0) 0 else blk: {
+            const now = time.monotonicNs();
+            if (now >= deadline_ns) return .{ .state = .pending, .bytes_read = 0 };
+            const rem_ns = deadline_ns - now;
+            const rem_ms = (rem_ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+            break :blk @intCast(@min(rem_ms, @as(u64, std.math.maxInt(i32))));
+        };
+
+        const rc = std.c.poll(&pfd, 1, poll_timeout);
         if (rc == 0) return .{ .state = .pending, .bytes_read = 0 };
         if (rc > 0) break;
         const err_no = std.c._errno().*;
@@ -91,23 +107,25 @@ pub fn pollReadPipe(raw_handle: i64, buf: []u8, timeout_ms: i32) Error!types.Pip
     const revents = pfd[0].revents;
     if ((revents & std.c.POLL.NVAL) != 0) return error.BadFileDescriptor;
 
-    if ((revents & std.c.POLL.IN) != 0) {
+    // On macOS, poll(2) may set POLLHUP without POLLIN while buffered bytes remain.
+    // Enter read(2) on either POLLIN or POLLHUP to drain buffered data before reporting .eof.
+    if ((revents & (std.c.POLL.IN | std.c.POLL.HUP)) != 0) {
         while (true) {
             const n = std.c.read(fd, buf.ptr, buf.len);
             if (n > 0) return .{ .state = .ready, .bytes_read = @intCast(n) };
             if (n == 0) return .{ .state = .eof, .bytes_read = 0 };
             const err_no = std.c._errno().*;
             if (err_no == @intFromEnum(std.c.E.INTR)) continue;
-            if (err_no == @intFromEnum(std.c.E.AGAIN)) return .{ .state = .pending, .bytes_read = 0 };
+            if (err_no == @intFromEnum(std.c.E.AGAIN)) {
+                if ((revents & std.c.POLL.HUP) != 0) return .{ .state = .eof, .bytes_read = 0 };
+                return .{ .state = .pending, .bytes_read = 0 };
+            }
             if (err_no == @intFromEnum(std.c.E.BADF)) return error.BadFileDescriptor;
             if (err_no == @intFromEnum(std.c.E.IO)) return error.InputOutput;
             return error.Unexpected;
         }
     }
 
-    if ((revents & std.c.POLL.HUP) != 0) {
-        return .{ .state = .eof, .bytes_read = 0 };
-    }
     if ((revents & std.c.POLL.ERR) != 0) {
         return error.InputOutput;
     }
@@ -115,26 +133,35 @@ pub fn pollReadPipe(raw_handle: i64, buf: []u8, timeout_ms: i32) Error!types.Pip
 }
 
 /// Polls a supervisor exit-status pipe for a 4-byte POSIX `waitpid(2)` status word.
-/// Returns `null` when pending, `error.EndOfStream` on EOF/short read, or the decoded `ExitStatus`.
+/// Returns `null` when pending, `error.EndOfStream` on EOF, `error.TimedOut` on partial
+/// read timeout, or the decoded `ExitStatus`.
 pub fn pollChildExitPipe(raw_handle: i64, timeout_ms: i32) Error!?types.ExitStatus {
     if (raw_handle < 0 or raw_handle > std.math.maxInt(i32)) return error.BadFileDescriptor;
     if (timeout_ms < 0) return error.InvalidArgument;
 
-    var raw_bytes: [4]u8 = undefined;
-    const first = try pollReadPipe(raw_handle, &raw_bytes, timeout_ms);
-    switch (first.state) {
-        .pending => return null,
-        .eof => return error.EndOfStream,
-        .ready => {},
-    }
+    const start_ns = time.monotonicNs();
+    const deadline_ns = start_ns +| (@as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms);
 
-    var total: usize = first.bytes_read;
-    const follow_timeout: i32 = if (timeout_ms > 0) timeout_ms else 50;
-    while (total < raw_bytes.len) {
-        const next = try pollReadPipe(raw_handle, raw_bytes[total..], follow_timeout);
-        switch (next.state) {
-            .ready => total += next.bytes_read,
-            .eof, .pending => return error.EndOfStream,
+    var raw_bytes: [4]u8 = undefined;
+    var got: usize = 0;
+
+    while (got < raw_bytes.len) {
+        const remaining_ms: i32 = if (timeout_ms == 0) 0 else blk: {
+            const now = time.monotonicNs();
+            if (now >= deadline_ns) break :blk 0;
+            const rem_ns = deadline_ns - now;
+            const rem_ms = (rem_ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+            break :blk @intCast(@min(rem_ms, @as(u64, std.math.maxInt(i32))));
+        };
+
+        const res = try pollReadPipe(raw_handle, raw_bytes[got..], remaining_ms);
+        switch (res.state) {
+            .ready => got += res.bytes_read,
+            .eof => return error.EndOfStream,
+            .pending => {
+                if (got == 0) return null;
+                return error.TimedOut;
+            },
         }
     }
 

@@ -99,7 +99,7 @@ comptime {
 // Internal Helpers (Zero-Panic Validation, Error Mapping, Opaque Boxing)
 // ============================================================================
 
-const c_alloc = std.heap.page_allocator;
+const c_alloc = if (builtin.link_libc) std.heap.c_allocator else std.heap.page_allocator;
 
 const FileBox = struct {
     handle: fs_mod.Handle,
@@ -111,16 +111,19 @@ const DynLibBox = struct {
 
 fn asFileBox(ptr: ?*ZrtFile) ?*FileBox {
     const p = ptr orelse return null;
+    if (@intFromPtr(p) % @alignOf(FileBox) != 0) return null;
     return @ptrCast(@alignCast(p));
 }
 
 fn asDynLibBox(ptr: ?*ZrtDynLib) ?*DynLibBox {
     const p = ptr orelse return null;
+    if (@intFromPtr(p) % @alignOf(DynLibBox) != 0) return null;
     return @ptrCast(@alignCast(p));
 }
 
 fn asLoop(ptr: ?*ZrLoop) ?*loop_mod.Loop {
     const p = ptr orelse return null;
+    if (@intFromPtr(p) % @alignOf(loop_mod.Loop) != 0) return null;
     return @ptrCast(@alignCast(p));
 }
 
@@ -155,6 +158,7 @@ fn mapError(err: anyerror) i32 {
     const status: ZrtStatus = switch (err) {
         error.InvalidArgument,
         error.InvalidInput,
+        error.InvalidUtf8,
         error.InvalidUri,
         error.InvalidPercentEncoding,
         error.EmbeddedNul,
@@ -809,10 +813,11 @@ pub export fn zrt_dialog_open_file(
     out_len: ?*usize,
     out_cancelled: ?*bool,
 ) callconv(.c) i32 {
-    const title_raw = optionalSlice(title_ptr, title_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
-    const title = if (title_raw.len > 0) title_raw else "Open File";
     if (out_cancelled) |c| c.* = false;
     if (out_len) |l| l.* = 0;
+    if (out_buf == null or out_cap == 0) return @intFromEnum(ZrtStatus.invalid_arg);
+    const title_raw = optionalSlice(title_ptr, title_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const title = if (title_raw.len > 0) title_raw else "Open File";
 
     var res = dialog_mod.openFile(c_alloc, .{
         .title = title,
@@ -835,8 +840,10 @@ pub export fn zrt_dialog_open_file(
 
     var total_len: usize = 0;
     for (res.paths, 0..) |p, idx| {
-        if (idx > 0) total_len += 1; // NUL separator between paths
-        total_len += p.len;
+        if (idx > 0) {
+            total_len = std.math.add(usize, total_len, 1) catch return @intFromEnum(ZrtStatus.out_of_memory);
+        }
+        total_len = std.math.add(usize, total_len, p.len) catch return @intFromEnum(ZrtStatus.out_of_memory);
     }
 
     const joined = c_alloc.alloc(u8, total_len) catch return @intFromEnum(ZrtStatus.out_of_memory);
@@ -888,18 +895,21 @@ pub export fn zr_loop_wake(loop: ?*ZrLoop) callconv(.c) bool {
 
 pub export fn zr_loop_add_fd(loop: ?*ZrLoop, fd: i32, token: u64, interest_mask: u32) callconv(.c) bool {
     const l = asLoop(loop) orelse return false;
+    if (fd < 0) return false;
     l.addFd(fd, token, loop_mod.EventMask.fromU32(interest_mask)) catch return false;
     return true;
 }
 
 pub export fn zr_loop_mod_fd(loop: ?*ZrLoop, fd: i32, token: u64, interest_mask: u32) callconv(.c) bool {
     const l = asLoop(loop) orelse return false;
+    if (fd < 0) return false;
     l.modFd(fd, token, loop_mod.EventMask.fromU32(interest_mask)) catch return false;
     return true;
 }
 
 pub export fn zr_loop_remove_fd(loop: ?*ZrLoop, fd: i32) callconv(.c) bool {
     const l = asLoop(loop) orelse return false;
+    if (fd < 0) return false;
     l.removeFd(fd) catch return false;
     return true;
 }
@@ -928,6 +938,7 @@ pub export fn zr_loop_poll(
     max_timeout_ms: i32,
 ) callconv(.c) i32 {
     const l = asLoop(loop) orelse return -1;
+    if (out_events == null and max_events > 0) return -1;
     const slice: []ZrReadyEvent = if (out_events) |ptr| ptr[0..max_events] else &.{};
     const n = l.poll(slice, max_timeout_ms) catch return -1;
     return @intCast(n);
@@ -1219,4 +1230,60 @@ test "C ABI: process decode_wait_status, poll_read_pipe/poll_exit_pipe invalid a
 
     const bad_uri = "file:///tmp/bad%00.txt";
     try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_dialog_decode_file_uri(bad_uri.ptr, bad_uri.len, &ubuf, ubuf.len, &ulen));
+}
+
+test "C ABI: audit regressions (dialog null/zero cap, loop null events & negative fd, unaligned handles)" {
+    // Finding #4: zrt_dialog_open_file rejects NULL out_buf or zero out_cap without opening modal UI
+    var dlen: usize = 99;
+    var cancelled: bool = true;
+    var dbuf: [16]u8 = undefined;
+    try std.testing.expectEqual(
+        @intFromEnum(ZrtStatus.invalid_arg),
+        zrt_dialog_open_file(null, 0, false, false, null, 0, &dlen, &cancelled),
+    );
+    try std.testing.expectEqual(@as(usize, 0), dlen);
+    try std.testing.expect(!cancelled);
+
+    try std.testing.expectEqual(
+        @intFromEnum(ZrtStatus.invalid_arg),
+        zrt_dialog_open_file(null, 0, false, false, null, 64, &dlen, &cancelled),
+    );
+    try std.testing.expectEqual(
+        @intFromEnum(ZrtStatus.invalid_arg),
+        zrt_dialog_open_file(null, 0, false, false, &dbuf, 0, &dlen, &cancelled),
+    );
+
+    // Findings #3 & #11: zr_loop negative fd rejection & NULL out_events with max_events > 0
+    const l = zr_loop_create() orelse return error.CreateFailed;
+    defer zr_loop_destroy(l);
+
+    try std.testing.expect(!zr_loop_add_fd(l, -1, 1, 1));
+    try std.testing.expect(!zr_loop_mod_fd(l, -1, 1, 1));
+    try std.testing.expect(!zr_loop_remove_fd(l, -1));
+    try std.testing.expectEqual(@as(i32, -1), zr_loop_poll(l, null, 16, 0));
+    try std.testing.expectEqual(@as(i32, 0), zr_loop_poll(l, null, 0, 0));
+
+    // Finding #15: unaligned opaque handle pointers rejected without UB/panic
+    var raw_storage: [16]u8 align(16) = [_]u8{0} ** 16;
+    const unaligned_addr: usize = @intFromPtr(&raw_storage[1]);
+    const bad_file: *ZrtFile = @ptrFromInt(unaligned_addr);
+    const bad_lib: *ZrtDynLib = @ptrFromInt(unaligned_addr);
+    const bad_loop: *ZrLoop = @ptrFromInt(unaligned_addr);
+
+    if (@alignOf(FileBox) > 1) {
+        var nread: usize = 0;
+        try std.testing.expectEqual(@intFromEnum(ZrtStatus.bad_handle), zrt_fs_read(bad_file, &dbuf, dbuf.len, &nread));
+        try std.testing.expectEqual(@intFromEnum(ZrtStatus.bad_handle), zrt_fs_write_all(bad_file, &dbuf, 1));
+        zrt_fs_close(bad_file);
+    }
+    if (@alignOf(DynLibBox) > 1) {
+        const sym = "malloc";
+        try std.testing.expectEqual(@as(?*anyopaque, null), zrt_dynlib_lookup(bad_lib, sym.ptr, sym.len));
+        zrt_dynlib_close(bad_lib);
+    }
+    if (@alignOf(loop_mod.Loop) > 1) {
+        try std.testing.expect(!zr_loop_wake(bad_loop));
+        try std.testing.expectEqual(@as(i32, -1), zr_loop_poll(bad_loop, null, 0, 0));
+        zr_loop_destroy(bad_loop);
+    }
 }
