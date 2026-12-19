@@ -36,7 +36,7 @@ pub const FsError = error{
 };
 
 fn currentErrno() std.c.E {
-    return @enumFromInt(std.c._errno().*);
+    return std.enums.fromInt(std.c.E, @intCast(std.c._errno().*)) orelse .INVAL;
 }
 
 fn mapErrno(err: std.c.E, fallback: FsError) FsError {
@@ -333,7 +333,7 @@ pub fn readDir(allocator: std.mem.Allocator, path: []const u8) ![]types.DirEntry
         const ent = std.c.readdir(dir) orelse {
             const err_num = std.c._errno().*;
             if (err_num != 0) {
-                return mapErrno(@enumFromInt(err_num), error.ReadFailed);
+                return mapErrno(std.enums.fromInt(std.c.E, @intCast(err_num)) orelse .INVAL, error.ReadFailed);
             }
             break;
         };

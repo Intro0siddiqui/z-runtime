@@ -17,7 +17,7 @@ pub fn setMinLevel(level: Level) void {
 
 /// Returns the active minimum log level.
 pub fn getMinLevel() Level {
-    return @enumFromInt(min_level.load(.acquire));
+    return std.enums.fromInt(Level, min_level.load(.acquire)) orelse .info;
 }
 
 /// Formats a structured log line into `out`, tracking exact written bytes on
