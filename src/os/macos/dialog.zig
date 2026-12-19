@@ -93,7 +93,7 @@ pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Erro
     sendBool(panel, sel_setCanChooseDirs, if (opts.directory) 1 else 0);
     sendBool(panel, sel_setCanChooseFiles, if (opts.directory) 0 else 1);
 
-    const title_z = try allocator.dupeZ(u8, opts.title);
+    const title_z = try dupeZ(allocator, opts.title);
     defer allocator.free(title_z);
     if (sendStr(cls_string, sel_stringWithUTF8, title_z.ptr)) |ns_title| {
         sendPtr(panel, sel_setTitle, ns_title);
@@ -125,4 +125,14 @@ pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Erro
     }
 
     return .{ .cancelled = false, .paths = try list.toOwnedSlice(allocator) };
+}
+
+/// Zig 0.17 removed `Allocator.dupeZ`; duplicate `s` with a trailing NUL.
+fn dupeZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
+    const dup = try allocator.dupe(u8, s);
+    defer allocator.free(dup);
+    const z = try allocator.alloc(u8, dup.len + 1);
+    @memcpy(z[0..dup.len], dup);
+    z[dup.len] = 0;
+    return z[0..dup.len :0];
 }

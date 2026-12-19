@@ -54,7 +54,7 @@ extern "kernel32" fn WriteFile(
 ) callconv(.winapi) c_int;
 
 var g_log_path: safety.BoundedBuf(512) = safety.BoundedBuf(512).init();
-var g_log_path_w: [513]u16 = [_]u16{0} ** 513;
+var g_log_path_w: [513]u16 = @splat(0);
 var g_log_path_w_len: usize = 0;
 var g_installed = std.atomic.Value(bool).init(false);
 var g_ready = std.atomic.Value(bool).init(false);
@@ -125,7 +125,7 @@ pub fn installCrashHandler(log_path: []const u8) !void {
         error.InvalidInput => return error.InvalidPath,
         error.BufferOverflow => return error.PathTooLong,
     };
-    var wide_buf: [513]u16 = [_]u16{0} ** 513;
+    var wide_buf: [513]u16 = @splat(0);
     const wide_len = try std.unicode.utf8ToUtf16Le(wide_buf[0..512], path_copy.slice());
     wide_buf[wide_len] = 0;
 

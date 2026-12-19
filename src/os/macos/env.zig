@@ -52,7 +52,7 @@ pub fn set(key: []const u8, value: []const u8) !void {
         return;
     }
 
-    const heap_val = try std.heap.page_allocator.dupeZ(u8, value);
+    const heap_val = try dupeZ(std.heap.page_allocator, value);
     defer std.heap.page_allocator.free(heap_val);
 
     lockEnv();
@@ -72,4 +72,14 @@ pub fn unset(key: []const u8) !void {
     if (unsetenv(zkey.sliceZ().ptr) != 0) {
         return error.EnvUnsetFailed;
     }
+}
+
+/// Zig 0.17 removed `Allocator.dupeZ`; duplicate `s` with a trailing NUL.
+fn dupeZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
+    const dup = try allocator.dupe(u8, s);
+    defer allocator.free(dup);
+    const z = try allocator.alloc(u8, dup.len + 1);
+    @memcpy(z[0..dup.len], dup);
+    z[dup.len] = 0;
+    return z[0..dup.len :0];
 }

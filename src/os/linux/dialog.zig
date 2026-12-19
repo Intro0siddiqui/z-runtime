@@ -21,7 +21,7 @@ const GVariantType = opaque {};
 const GDBusConnection = opaque {};
 
 const GVariantBuilder = extern struct {
-    u: [16]usize = .{0} ** 16,
+    u: [16]usize = @splat(0),
 };
 
 const GError = extern struct {
@@ -376,14 +376,20 @@ pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Erro
     const sender_len = sender_src.len;
 
     var token_buf: [64]u8 = undefined;
-    const token = std.fmt.bufPrintZ(&token_buf, "zrt_{d}_{d}", .{ process.pid(), time.monotonicNs() }) catch return error.PortalFailed;
+    const token = std.fmt.bufPrint(&token_buf, "zrt_{d}_{d}", .{ process.pid(), time.monotonicNs() }) catch return error.PortalFailed;
+    if (token.len >= token_buf.len) return error.PortalFailed;
+    token_buf[token.len] = 0;
+    const token_z = token_buf[0..token.len :0];
 
     var req_path_buf: [512]u8 = undefined;
-    const expected_req_path = std.fmt.bufPrintZ(
+    const expected_req_path = std.fmt.bufPrint(
         &req_path_buf,
         "/org/freedesktop/portal/desktop/request/{s}/{s}",
-        .{ sender_buf[0..sender_len], token },
+        .{ sender_buf[0..sender_len], token_z },
     ) catch return error.PortalFailed;
+    if (expected_req_path.len >= req_path_buf.len) return error.PortalFailed;
+    req_path_buf[expected_req_path.len] = 0;
+    const expected_req_path_z = req_path_buf[0..expected_req_path.len :0];
 
     var state = PortalResponseState{
         .api = &api,
@@ -399,7 +405,7 @@ pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Erro
         "org.freedesktop.portal.Desktop",
         "org.freedesktop.portal.Request",
         "Response",
-        expected_req_path.ptr,
+        expected_req_path_z.ptr,
         null,
         0,
         onPortalResponse,
@@ -425,9 +431,9 @@ pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Erro
     defer api.g_dbus_connection_signal_unsubscribe(conn, owner_sub_id);
 
     // Allocate C strings before building GVariant options so options_v cannot leak on OOM.
-    const parent_z = try allocator.dupeZ(u8, opts.parent_window orelse "");
+    const parent_z = try dupeZ(allocator, opts.parent_window orelse "");
     defer allocator.free(parent_z);
-    const title_z = try allocator.dupeZ(u8, opts.title);
+    const title_z = try dupeZ(allocator, opts.title);
     defer allocator.free(title_z);
 
     // Build parameters tuple: (parent_window: s, title: s, options: a{sv})
@@ -436,7 +442,7 @@ pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Erro
 
     var builder: GVariantBuilder = .{};
     api.g_variant_builder_init(&builder, dict_type);
-    try addDictStringEntry(&api, &builder, "handle_token", token.ptr);
+    try addDictStringEntry(&api, &builder, "handle_token", token_z.ptr);
     try addDictBoolEntry(&api, &builder, "multiple", opts.multiple);
     try addDictBoolEntry(&api, &builder, "directory", opts.directory);
 
@@ -490,7 +496,7 @@ pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Erro
             var actual_len: usize = 0;
             if (api.g_variant_get_string(actual_path_v, &actual_len)) |actual_cstr| {
                 const actual_slice = actual_cstr[0..actual_len];
-                if (!std.mem.eql(u8, actual_slice, expected_req_path)) {
+                if (!std.mem.eql(u8, actual_slice, expected_req_path_z)) {
                     if (sub_id != 0) api.g_dbus_connection_signal_unsubscribe(conn, sub_id);
                     sub_id = api.g_dbus_connection_signal_subscribe(
                         conn,
@@ -529,4 +535,14 @@ pub fn openFile(allocator: std.mem.Allocator, opts: dialog.OpenFileOptions) Erro
 
     const owned = try state.paths.toOwnedSlice(allocator);
     return .{ .cancelled = false, .paths = owned };
+}
+
+/// Zig 0.17 removed `Allocator.dupeZ`; duplicate `s` with a trailing NUL.
+fn dupeZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
+    const dup = try allocator.dupe(u8, s);
+    defer allocator.free(dup);
+    const z = try allocator.alloc(u8, dup.len + 1);
+    @memcpy(z[0..dup.len], dup);
+    z[dup.len] = 0;
+    return z[0..dup.len :0];
 }

@@ -52,22 +52,23 @@ fn pointerDiagnostic(comptime T: type) ?[]const u8 {
         .vector => |vec| pointerDiagnostic(vec.child),
         .error_union => |eu| pointerDiagnostic(eu.payload),
         .@"struct" => |st| {
-            inline for (st.fields) |field| {
-                if (comptime pointerDiagnostic(field.type)) |msg| {
-                    return "field '" ++ field.name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
+            inline for (st.field_names, st.field_types) |field_name, field_type| {
+                if (comptime pointerDiagnostic(field_type)) |msg| {
+                    return "field '" ++ field_name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
                 }
             }
             return null;
         },
         .@"union" => |un| {
-            inline for (un.fields) |field| {
-                if (comptime pointerDiagnostic(field.type)) |msg| {
-                    return "union field '" ++ field.name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
+            inline for (un.field_names, un.field_types) |field_name, field_type| {
+                if (comptime pointerDiagnostic(field_type)) |msg| {
+                    return "union field '" ++ field_name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
                 }
             }
             return null;
         },
         .@"opaque" => "opaque type '" ++ @typeName(T) ++ "' is forbidden",
+        .spirv => "spirv type '" ++ @typeName(T) ++ "' is forbidden",
         .frame, .@"anyframe" => "async frame type '" ++ @typeName(T) ++ "' is forbidden",
         .void,
         .bool,
@@ -136,9 +137,9 @@ fn podDiagnostic(comptime T: type) ?[]const u8 {
             if (@sizeOf(T) == 0) {
                 break :blk "struct '" ++ @typeName(T) ++ "' is zero-sized";
             }
-            inline for (st.fields) |field| {
-                if (comptime podDiagnostic(field.type)) |msg| {
-                    break :blk "field '" ++ field.name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
+            inline for (st.field_names, st.field_types) |field_name, field_type| {
+                if (comptime podDiagnostic(field_type)) |msg| {
+                    break :blk "field '" ++ field_name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
                 }
             }
             break :blk null;
@@ -153,9 +154,9 @@ fn podDiagnostic(comptime T: type) ?[]const u8 {
             if (@sizeOf(T) == 0) {
                 break :blk "union '" ++ @typeName(T) ++ "' is zero-sized";
             }
-            inline for (un.fields) |field| {
-                if (comptime podDiagnostic(field.type)) |msg| {
-                    break :blk "union field '" ++ field.name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
+            inline for (un.field_names, un.field_types) |field_name, field_type| {
+                if (comptime podDiagnostic(field_type)) |msg| {
+                    break :blk "union field '" ++ field_name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
                 }
             }
             break :blk null;
@@ -246,7 +247,7 @@ pub fn BoundedBuf(comptime capacity: usize) type {
         const Self = @This();
         pub const max_len: usize = capacity;
 
-        data: [capacity + 1]u8 = [_]u8{0} ** (capacity + 1),
+        data: [capacity + 1]u8 = @splat(0),
         len: usize = 0,
 
         pub fn init() Self {
@@ -322,7 +323,7 @@ fn safeScratchArgDiagnostic(comptime T: type) ?[]const u8 {
     }
     return switch (@typeInfo(T)) {
         .pointer => |ptr| blk: {
-            if (!ptr.is_const) {
+            if (!ptr.attrs.@"const") {
                 if (comptime pointerDiagnostic(ptr.child)) |msg| {
                     break :blk "mutable out-parameter '" ++ @typeName(T) ++ "' can capture scratch pointers (" ++ msg ++ ")";
                 }
@@ -337,17 +338,17 @@ fn safeScratchArgDiagnostic(comptime T: type) ?[]const u8 {
         .array => |arr| safeScratchArgDiagnostic(arr.child),
         .error_union => |eu| safeScratchArgDiagnostic(eu.payload),
         .@"struct" => |st| {
-            inline for (st.fields) |field| {
-                if (comptime safeScratchArgDiagnostic(field.type)) |msg| {
-                    return "arg field '" ++ field.name ++ "': " ++ msg;
+            inline for (st.field_names, st.field_types) |field_name, field_type| {
+                if (comptime safeScratchArgDiagnostic(field_type)) |msg| {
+                    return "arg field '" ++ field_name ++ "': " ++ msg;
                 }
             }
             return null;
         },
         .@"union" => |un| {
-            inline for (un.fields) |field| {
-                if (comptime safeScratchArgDiagnostic(field.type)) |msg| {
-                    return "arg union field '" ++ field.name ++ "': " ++ msg;
+            inline for (un.field_names, un.field_types) |field_name, field_type| {
+                if (comptime safeScratchArgDiagnostic(field_type)) |msg| {
+                    return "arg union field '" ++ field_name ++ "': " ++ msg;
                 }
             }
             return null;
@@ -396,22 +397,22 @@ fn containsCPointerDepth(comptime T: type, comptime depth: usize) bool {
             if (fn_info.return_type) |ret_t| {
                 if (containsCPointerDepth(ret_t, depth - 1)) return true;
             }
-            inline for (fn_info.params) |param| {
-                if (param.type) |param_t| {
+            inline for (fn_info.param_types) |param_type| {
+                if (param_type) |param_t| {
                     if (containsCPointerDepth(param_t, depth - 1)) return true;
                 }
             }
             return false;
         },
         .@"struct" => |st| {
-            inline for (st.fields) |field| {
-                if (containsCPointerDepth(field.type, depth - 1)) return true;
+            inline for (st.field_types) |field_type| {
+                if (containsCPointerDepth(field_type, depth - 1)) return true;
             }
             return false;
         },
         .@"union" => |un| {
-            inline for (un.fields) |field| {
-                if (containsCPointerDepth(field.type, depth - 1)) return true;
+            inline for (un.field_types) |field_type| {
+                if (containsCPointerDepth(field_type, depth - 1)) return true;
             }
             return false;
         },
@@ -457,8 +458,8 @@ pub fn verifyBackend(
                         ));
                     }
                 }
-                for (fn_info.params) |param| {
-                    if (param.type) |param_t| {
+                for (fn_info.param_types) |param_type| {
+                    if (param_type) |param_t| {
                         if (containsCPointer(param_t)) {
                             @compileError(std.fmt.comptimePrint(
                                 "z-runtime safety [Rule 6 - NoCPointerLeak] failed: '{s}.{s}' accepts raw C pointer type '{s}'",
@@ -478,8 +479,8 @@ pub fn verifyBackend(
 pub fn verifyModule(comptime module_name: []const u8, comptime Mod: type) void {
     comptime {
         @setEvalBranchQuota(50_000);
-        for (@typeInfo(Mod).@"struct".decls) |decl| {
-            const field_val = @field(Mod, decl.name);
+        for (@typeInfo(Mod).@"struct".decl_names) |decl_name| {
+            const field_val = @field(Mod, decl_name);
             const FieldT = @TypeOf(field_val);
             if (@typeInfo(FieldT) == .@"fn") {
                 const fn_info = @typeInfo(FieldT).@"fn";
@@ -487,16 +488,16 @@ pub fn verifyModule(comptime module_name: []const u8, comptime Mod: type) void {
                     if (containsCPointer(ret_t)) {
                         @compileError(std.fmt.comptimePrint(
                             "z-runtime safety [Rule 6 - NoCPointerLeak] failed: '{s}.{s}' returns raw C pointer type '{s}'",
-                            .{ module_name, decl.name, @typeName(ret_t) },
+                            .{ module_name, decl_name, @typeName(ret_t) },
                         ));
                     }
                 }
-                for (fn_info.params) |param| {
-                    if (param.type) |param_t| {
+                for (fn_info.param_types) |param_type| {
+                    if (param_type) |param_t| {
                         if (containsCPointer(param_t)) {
                             @compileError(std.fmt.comptimePrint(
                                 "z-runtime safety [Rule 6 - NoCPointerLeak] failed: '{s}.{s}' accepts raw C pointer type '{s}'",
-                                .{ module_name, decl.name, @typeName(param_t) },
+                                .{ module_name, decl_name, @typeName(param_t) },
                             ));
                         }
                     }
@@ -505,7 +506,7 @@ pub fn verifyModule(comptime module_name: []const u8, comptime Mod: type) void {
                 if (containsCPointer(field_val)) {
                     @compileError(std.fmt.comptimePrint(
                         "z-runtime safety [Rule 6 - NoCPointerLeak] failed: '{s}.{s}' type contains raw C pointer",
-                        .{ module_name, decl.name },
+                        .{ module_name, decl_name },
                     ));
                 }
             }
@@ -522,7 +523,7 @@ pub fn verifyModule(comptime module_name: []const u8, comptime Mod: type) void {
 pub fn assertPageAlignedPtr(comptime PtrT: type) void {
     comptime {
         const info = @typeInfo(PtrT);
-        if (info != .pointer or (info.pointer.alignment orelse 1) < 4096) {
+        if (info != .pointer or (info.pointer.attrs.@"align" orelse @alignOf(info.pointer.child)) < 4096) {
             @compileError("z-runtime safety [Rule 7 - PageAlignedPtr] failed: expected pointer aligned to >= 4096 bytes, got '" ++ @typeName(PtrT) ++ "'");
         }
     }

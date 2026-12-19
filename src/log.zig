@@ -8,11 +8,11 @@ const safety = @import("safety.zig");
 
 pub const Level = types.LogLevel;
 
-var min_level: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(Level.info));
+var min_level: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(Level.info));
 
 /// Sets the minimum log level emitted to stderr.
 pub fn setMinLevel(level: Level) void {
-    min_level.store(@intFromEnum(level), .release);
+    min_level.store(@backingInt(level), .release);
 }
 
 /// Returns the active minimum log level.
@@ -54,10 +54,10 @@ fn formatLine(
 /// Formats a structured log line into a bounded stack buffer (`safety.BoundedBuf`)
 /// and writes it directly to stderr without heap allocation.
 pub fn write(level: Level, scope: []const u8, comptime fmt: []const u8, args: anytype) void {
-    if (@intFromEnum(level) < min_level.load(.acquire)) return;
+    if (@backingInt(level) < min_level.load(.acquire)) return;
 
     var buf = safety.BoundedBuf(1024).init();
-    var line_buf: [1024]u8 = [_]u8{0} ** 1024;
+    var line_buf: [1024]u8 = @splat(0);
     const formatted = formatLine(&line_buf, level, scope, fmt, args);
 
     buf.appendSlice(formatted) catch {};
@@ -90,7 +90,7 @@ test "log level filtering" {
 }
 
 test "log truncation tracks exact written bytes and terminates with newline" {
-    var small_buf: [64]u8 = [_]u8{0xAA} ** 64;
+    var small_buf: [64]u8 = @splat(0xAA);
     const long_payload = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz0123456789";
     const line = formatLine(&small_buf, .info, "trunc", "payload={s}", .{long_payload});
     try std.testing.expect(line.len > 0);

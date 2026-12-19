@@ -143,15 +143,15 @@ fn writeOutString(src: []const u8, out_buf: ?[*]u8, out_cap: usize, out_len: ?*u
     if (out_len) |len_ptr| {
         len_ptr.* = src.len;
     }
-    const buf = out_buf orelse return @intFromEnum(ZrtStatus.buffer_too_small);
+    const buf = out_buf orelse return @backingInt(ZrtStatus.buffer_too_small);
     if (out_cap <= src.len) {
-        return @intFromEnum(ZrtStatus.buffer_too_small);
+        return @backingInt(ZrtStatus.buffer_too_small);
     }
     if (src.len > 0) {
         @memcpy(buf[0..src.len], src);
     }
     buf[src.len] = 0;
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 fn mapError(err: anyerror) i32 {
@@ -205,7 +205,7 @@ fn mapError(err: anyerror) i32 {
 
         else => .io,
     };
-    return @intFromEnum(status);
+    return @backingInt(status);
 }
 
 fn toZrtFileStat(st: types.FileStat) ZrtFileStat {
@@ -265,17 +265,17 @@ pub export fn zrt_process_uid_or_user_tag(
 }
 
 pub export fn zrt_process_write_stdout(ptr: ?[*]const u8, len: usize) callconv(.c) i32 {
-    const bytes = optionalSlice(ptr, len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
-    if (bytes.len == 0) return @intFromEnum(ZrtStatus.ok);
+    const bytes = optionalSlice(ptr, len) orelse return @backingInt(ZrtStatus.invalid_arg);
+    if (bytes.len == 0) return @backingInt(ZrtStatus.ok);
     process_mod.writeStdout(bytes) catch |err| return mapError(err);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_process_write_stderr(ptr: ?[*]const u8, len: usize) callconv(.c) i32 {
-    const bytes = optionalSlice(ptr, len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
-    if (bytes.len == 0) return @intFromEnum(ZrtStatus.ok);
+    const bytes = optionalSlice(ptr, len) orelse return @backingInt(ZrtStatus.invalid_arg);
+    if (bytes.len == 0) return @backingInt(ZrtStatus.ok);
     process_mod.writeStderr(bytes) catch |err| return mapError(err);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_process_poll_read_pipe(
@@ -286,18 +286,18 @@ pub export fn zrt_process_poll_read_pipe(
     out_state: ?*u8,
     out_read: ?*usize,
 ) callconv(.c) i32 {
-    const state_ptr = out_state orelse return @intFromEnum(ZrtStatus.invalid_arg);
-    const read_ptr = out_read orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const state_ptr = out_state orelse return @backingInt(ZrtStatus.invalid_arg);
+    const read_ptr = out_read orelse return @backingInt(ZrtStatus.invalid_arg);
     state_ptr.* = ZRT_PIPE_PENDING;
     read_ptr.* = 0;
 
-    if (timeout_ms < 0 or out_cap == 0) return @intFromEnum(ZrtStatus.invalid_arg);
-    const buf = out_buf orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    if (timeout_ms < 0 or out_cap == 0) return @backingInt(ZrtStatus.invalid_arg);
+    const buf = out_buf orelse return @backingInt(ZrtStatus.invalid_arg);
 
     const res = process_mod.pollReadPipe(raw_handle, buf[0..out_cap], timeout_ms) catch |err| return mapError(err);
-    state_ptr.* = @intFromEnum(res.state);
+    state_ptr.* = @backingInt(res.state);
     read_ptr.* = res.bytes_read;
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_process_poll_exit_pipe(
@@ -306,37 +306,37 @@ pub export fn zrt_process_poll_exit_pipe(
     out_ready: ?*bool,
     out_status: ?*ZrtExitStatus,
 ) callconv(.c) i32 {
-    const ready_ptr = out_ready orelse return @intFromEnum(ZrtStatus.invalid_arg);
-    const status_ptr = out_status orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const ready_ptr = out_ready orelse return @backingInt(ZrtStatus.invalid_arg);
+    const status_ptr = out_status orelse return @backingInt(ZrtStatus.invalid_arg);
     ready_ptr.* = false;
     status_ptr.* = .{};
 
-    if (timeout_ms < 0) return @intFromEnum(ZrtStatus.invalid_arg);
+    if (timeout_ms < 0) return @backingInt(ZrtStatus.invalid_arg);
 
     const maybe_status = process_mod.pollChildExitPipe(raw_handle, timeout_ms) catch |err| return mapError(err);
     if (maybe_status) |st| {
         ready_ptr.* = true;
         status_ptr.* = .{
-            .kind = @intFromEnum(st.kind),
+            .kind = @backingInt(st.kind),
             ._pad = .{ 0, 0, 0 },
             .code = st.code,
         };
     }
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_process_decode_wait_status(
     raw_status: i32,
     out_status: ?*ZrtExitStatus,
 ) callconv(.c) i32 {
-    const status_ptr = out_status orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const status_ptr = out_status orelse return @backingInt(ZrtStatus.invalid_arg);
     const decoded = types.ExitStatus.decodePosixWaitStatus(raw_status);
     status_ptr.* = .{
-        .kind = @intFromEnum(decoded.kind),
+        .kind = @backingInt(decoded.kind),
         ._pad = .{ 0, 0, 0 },
         .code = decoded.code,
     };
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 // ============================================================================
@@ -350,11 +350,11 @@ pub export fn zrt_env_get(
     out_cap: usize,
     out_len: ?*usize,
 ) callconv(.c) i32 {
-    const key = requiredSlice(key_ptr, key_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const key = requiredSlice(key_ptr, key_len) orelse return @backingInt(ZrtStatus.invalid_arg);
     const maybe_val = env_mod.get(c_alloc, key) catch |err| return mapError(err);
     const val = maybe_val orelse {
         if (out_len) |lp| lp.* = 0;
-        return @intFromEnum(ZrtStatus.not_found);
+        return @backingInt(ZrtStatus.not_found);
     };
     defer c_alloc.free(val);
     return writeOutString(val, out_buf, out_cap, out_len);
@@ -367,11 +367,11 @@ pub export fn zrt_env_get_non_empty(
     out_cap: usize,
     out_len: ?*usize,
 ) callconv(.c) i32 {
-    const key = requiredSlice(key_ptr, key_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const key = requiredSlice(key_ptr, key_len) orelse return @backingInt(ZrtStatus.invalid_arg);
     const maybe_val = env_mod.getNonEmpty(c_alloc, key) catch |err| return mapError(err);
     const val = maybe_val orelse {
         if (out_len) |lp| lp.* = 0;
-        return @intFromEnum(ZrtStatus.not_found);
+        return @backingInt(ZrtStatus.not_found);
     };
     defer c_alloc.free(val);
     return writeOutString(val, out_buf, out_cap, out_len);
@@ -388,16 +388,16 @@ pub export fn zrt_env_set(
     val_ptr: ?[*]const u8,
     val_len: usize,
 ) callconv(.c) i32 {
-    const key = requiredSlice(key_ptr, key_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
-    const val = optionalSlice(val_ptr, val_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const key = requiredSlice(key_ptr, key_len) orelse return @backingInt(ZrtStatus.invalid_arg);
+    const val = optionalSlice(val_ptr, val_len) orelse return @backingInt(ZrtStatus.invalid_arg);
     env_mod.set(key, val) catch |err| return mapError(err);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_env_unset(key_ptr: ?[*]const u8, key_len: usize) callconv(.c) i32 {
-    const key = requiredSlice(key_ptr, key_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const key = requiredSlice(key_ptr, key_len) orelse return @backingInt(ZrtStatus.invalid_arg);
     env_mod.unset(key) catch |err| return mapError(err);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 // ============================================================================
@@ -411,7 +411,7 @@ pub export fn zrt_dirs_profile(
     out_cap: usize,
     out_len: ?*usize,
 ) callconv(.c) i32 {
-    const app = requiredSlice(app_ptr, app_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const app = requiredSlice(app_ptr, app_len) orelse return @backingInt(ZrtStatus.invalid_arg);
     const path = dirs_mod.profileDir(c_alloc, app) catch |err| return mapError(err);
     defer c_alloc.free(path);
     return writeOutString(path, out_buf, out_cap, out_len);
@@ -424,7 +424,7 @@ pub export fn zrt_dirs_cache(
     out_cap: usize,
     out_len: ?*usize,
 ) callconv(.c) i32 {
-    const app = requiredSlice(app_ptr, app_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const app = requiredSlice(app_ptr, app_len) orelse return @backingInt(ZrtStatus.invalid_arg);
     const path = dirs_mod.cacheDir(c_alloc, app) catch |err| return mapError(err);
     defer c_alloc.free(path);
     return writeOutString(path, out_buf, out_cap, out_len);
@@ -437,7 +437,7 @@ pub export fn zrt_dirs_data(
     out_cap: usize,
     out_len: ?*usize,
 ) callconv(.c) i32 {
-    const app = requiredSlice(app_ptr, app_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const app = requiredSlice(app_ptr, app_len) orelse return @backingInt(ZrtStatus.invalid_arg);
     const path = dirs_mod.dataDir(c_alloc, app) catch |err| return mapError(err);
     defer c_alloc.free(path);
     return writeOutString(path, out_buf, out_cap, out_len);
@@ -490,18 +490,18 @@ pub export fn zrt_dynlib_open(
     path_len: usize,
     out_lib: ?*?*ZrtDynLib,
 ) callconv(.c) i32 {
-    const out = out_lib orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const out = out_lib orelse return @backingInt(ZrtStatus.invalid_arg);
     out.* = null;
-    const path = requiredSlice(path_ptr, path_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const path = requiredSlice(path_ptr, path_len) orelse return @backingInt(ZrtStatus.invalid_arg);
 
     var lib = dynlib_mod.Library.open(path) catch |err| return mapError(err);
     const box = c_alloc.create(DynLibBox) catch {
         lib.close();
-        return @intFromEnum(ZrtStatus.out_of_memory);
+        return @backingInt(ZrtStatus.out_of_memory);
     };
     box.* = .{ .lib = lib };
     out.* = @ptrCast(box);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_dynlib_close(lib: ?*ZrtDynLib) callconv(.c) void {
@@ -542,18 +542,18 @@ pub export fn zrt_mem_protect(
     prot_flags: u32,
 ) callconv(.c) i32 {
     const valid_mask = ZRT_PROT_READ | ZRT_PROT_WRITE | ZRT_PROT_EXEC;
-    if ((prot_flags & ~valid_mask) != 0) return @intFromEnum(ZrtStatus.invalid_arg);
-    if (len == 0) return @intFromEnum(ZrtStatus.ok);
-    const p = ptr orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    if ((prot_flags & ~valid_mask) != 0) return @backingInt(ZrtStatus.invalid_arg);
+    if (len == 0) return @backingInt(ZrtStatus.ok);
+    const p = ptr orelse return @backingInt(ZrtStatus.invalid_arg);
 
     const addr = @intFromPtr(p);
     const page_sz = @max(mem_mod.pageSize(), 4096);
     const offset = addr % page_sz;
     const aligned_addr = addr - offset;
     if (aligned_addr == 0 or aligned_addr % 4096 != 0) {
-        return @intFromEnum(ZrtStatus.invalid_arg);
+        return @backingInt(ZrtStatus.invalid_arg);
     }
-    const aligned_len = std.math.add(usize, len, offset) catch return @intFromEnum(ZrtStatus.invalid_arg);
+    const aligned_len = std.math.add(usize, len, offset) catch return @backingInt(ZrtStatus.invalid_arg);
 
     const aligned_ptr: [*]align(4096) u8 = @ptrFromInt(aligned_addr);
     const prot: types.Protection = .{
@@ -562,7 +562,7 @@ pub export fn zrt_mem_protect(
         .exec = (prot_flags & ZRT_PROT_EXEC) != 0,
     };
     mem_mod.protect(aligned_ptr, aligned_len, prot) catch |err| return mapError(err);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 // ============================================================================
@@ -574,18 +574,18 @@ pub export fn zrt_fs_open_read_nofollow(
     path_len: usize,
     out_file: ?*?*ZrtFile,
 ) callconv(.c) i32 {
-    const out = out_file orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const out = out_file orelse return @backingInt(ZrtStatus.invalid_arg);
     out.* = null;
-    const path = requiredSlice(path_ptr, path_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const path = requiredSlice(path_ptr, path_len) orelse return @backingInt(ZrtStatus.invalid_arg);
 
     var handle = fs_mod.openReadNoFollow(path) catch |err| return mapError(err);
     const box = c_alloc.create(FileBox) catch {
         fs_mod.close(&handle);
-        return @intFromEnum(ZrtStatus.out_of_memory);
+        return @backingInt(ZrtStatus.out_of_memory);
     };
     box.* = .{ .handle = handle };
     out.* = @ptrCast(box);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_fs_open_write_create(
@@ -594,18 +594,18 @@ pub export fn zrt_fs_open_write_create(
     mode: u32,
     out_file: ?*?*ZrtFile,
 ) callconv(.c) i32 {
-    const out = out_file orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const out = out_file orelse return @backingInt(ZrtStatus.invalid_arg);
     out.* = null;
-    const path = requiredSlice(path_ptr, path_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const path = requiredSlice(path_ptr, path_len) orelse return @backingInt(ZrtStatus.invalid_arg);
 
     var handle = fs_mod.openWriteCreate(path, mode) catch |err| return mapError(err);
     const box = c_alloc.create(FileBox) catch {
         fs_mod.close(&handle);
-        return @intFromEnum(ZrtStatus.out_of_memory);
+        return @backingInt(ZrtStatus.out_of_memory);
     };
     box.* = .{ .handle = handle };
     out.* = @ptrCast(box);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_fs_close(file: ?*ZrtFile) callconv(.c) void {
@@ -620,15 +620,15 @@ pub export fn zrt_fs_read(
     buf_len: usize,
     out_read: ?*usize,
 ) callconv(.c) i32 {
-    const read_ptr = out_read orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const read_ptr = out_read orelse return @backingInt(ZrtStatus.invalid_arg);
     read_ptr.* = 0;
-    const box = asFileBox(file) orelse return @intFromEnum(ZrtStatus.bad_handle);
-    if (buf_len == 0) return @intFromEnum(ZrtStatus.ok);
-    const buf = out_buf orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const box = asFileBox(file) orelse return @backingInt(ZrtStatus.bad_handle);
+    if (buf_len == 0) return @backingInt(ZrtStatus.ok);
+    const buf = out_buf orelse return @backingInt(ZrtStatus.invalid_arg);
 
     const n = fs_mod.read(box.handle, buf[0..buf_len]) catch |err| return mapError(err);
     read_ptr.* = n;
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_fs_write_all(
@@ -636,24 +636,24 @@ pub export fn zrt_fs_write_all(
     data_ptr: ?[*]const u8,
     data_len: usize,
 ) callconv(.c) i32 {
-    const box = asFileBox(file) orelse return @intFromEnum(ZrtStatus.bad_handle);
-    const bytes = optionalSlice(data_ptr, data_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
-    if (bytes.len == 0) return @intFromEnum(ZrtStatus.ok);
+    const box = asFileBox(file) orelse return @backingInt(ZrtStatus.bad_handle);
+    const bytes = optionalSlice(data_ptr, data_len) orelse return @backingInt(ZrtStatus.invalid_arg);
+    if (bytes.len == 0) return @backingInt(ZrtStatus.ok);
 
     fs_mod.writeAll(box.handle, bytes) catch |err| return mapError(err);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_fs_stat_fd(
     file: ?*ZrtFile,
     out_stat: ?*ZrtFileStat,
 ) callconv(.c) i32 {
-    const st_out = out_stat orelse return @intFromEnum(ZrtStatus.invalid_arg);
-    const box = asFileBox(file) orelse return @intFromEnum(ZrtStatus.bad_handle);
+    const st_out = out_stat orelse return @backingInt(ZrtStatus.invalid_arg);
+    const box = asFileBox(file) orelse return @backingInt(ZrtStatus.bad_handle);
 
     const st = fs_mod.statFd(box.handle) catch |err| return mapError(err);
     st_out.* = toZrtFileStat(st);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_fs_stat_path(
@@ -661,21 +661,21 @@ pub export fn zrt_fs_stat_path(
     path_len: usize,
     out_stat: ?*ZrtFileStat,
 ) callconv(.c) i32 {
-    const st_out = out_stat orelse return @intFromEnum(ZrtStatus.invalid_arg);
-    const path = requiredSlice(path_ptr, path_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const st_out = out_stat orelse return @backingInt(ZrtStatus.invalid_arg);
+    const path = requiredSlice(path_ptr, path_len) orelse return @backingInt(ZrtStatus.invalid_arg);
 
     const st = fs_mod.statPath(path) catch |err| return mapError(err);
     st_out.* = toZrtFileStat(st);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_fs_create_dir_all(
     path_ptr: ?[*]const u8,
     path_len: usize,
 ) callconv(.c) i32 {
-    const path = requiredSlice(path_ptr, path_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const path = requiredSlice(path_ptr, path_len) orelse return @backingInt(ZrtStatus.invalid_arg);
     fs_mod.createDirAll(path) catch |err| return mapError(err);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_fs_chmod_owner_only(
@@ -683,9 +683,9 @@ pub export fn zrt_fs_chmod_owner_only(
     path_len: usize,
     is_dir: bool,
 ) callconv(.c) i32 {
-    const path = requiredSlice(path_ptr, path_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const path = requiredSlice(path_ptr, path_len) orelse return @backingInt(ZrtStatus.invalid_arg);
     fs_mod.chmodOwnerOnly(path, is_dir) catch |err| return mapError(err);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_fs_atomic_copy_file(
@@ -694,10 +694,10 @@ pub export fn zrt_fs_atomic_copy_file(
     dst_ptr: ?[*]const u8,
     dst_len: usize,
 ) callconv(.c) i32 {
-    const src = requiredSlice(src_ptr, src_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
-    const dst = requiredSlice(dst_ptr, dst_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const src = requiredSlice(src_ptr, src_len) orelse return @backingInt(ZrtStatus.invalid_arg);
+    const dst = requiredSlice(dst_ptr, dst_len) orelse return @backingInt(ZrtStatus.invalid_arg);
     fs_mod.atomicCopyFile(src, dst) catch |err| return mapError(err);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_fs_append_file(
@@ -706,19 +706,19 @@ pub export fn zrt_fs_append_file(
     data_ptr: ?[*]const u8,
     data_len: usize,
 ) callconv(.c) i32 {
-    const path = requiredSlice(path_ptr, path_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
-    const bytes = optionalSlice(data_ptr, data_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const path = requiredSlice(path_ptr, path_len) orelse return @backingInt(ZrtStatus.invalid_arg);
+    const bytes = optionalSlice(data_ptr, data_len) orelse return @backingInt(ZrtStatus.invalid_arg);
     fs_mod.appendFile(path, bytes) catch |err| return mapError(err);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_fs_unlink(
     path_ptr: ?[*]const u8,
     path_len: usize,
 ) callconv(.c) i32 {
-    const path = requiredSlice(path_ptr, path_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const path = requiredSlice(path_ptr, path_len) orelse return @backingInt(ZrtStatus.invalid_arg);
     fs_mod.unlink(path) catch |err| return mapError(err);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_fs_rename(
@@ -727,10 +727,10 @@ pub export fn zrt_fs_rename(
     new_ptr: ?[*]const u8,
     new_len: usize,
 ) callconv(.c) i32 {
-    const old_path = requiredSlice(old_ptr, old_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
-    const new_path = requiredSlice(new_ptr, new_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const old_path = requiredSlice(old_ptr, old_len) orelse return @backingInt(ZrtStatus.invalid_arg);
+    const new_path = requiredSlice(new_ptr, new_len) orelse return @backingInt(ZrtStatus.invalid_arg);
     fs_mod.rename(old_path, new_path) catch |err| return mapError(err);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 // ============================================================================
@@ -741,9 +741,9 @@ pub export fn zrt_signal_install_crash_handler(
     path_ptr: ?[*]const u8,
     path_len: usize,
 ) callconv(.c) i32 {
-    const path = requiredSlice(path_ptr, path_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const path = requiredSlice(path_ptr, path_len) orelse return @backingInt(ZrtStatus.invalid_arg);
     signal_mod.installCrashHandler(path) catch |err| return mapError(err);
-    return @intFromEnum(ZrtStatus.ok);
+    return @backingInt(ZrtStatus.ok);
 }
 
 pub export fn zrt_signal_is_crash_handler_installed() callconv(.c) bool {
@@ -755,7 +755,7 @@ pub export fn zrt_signal_is_crash_handler_installed() callconv(.c) bool {
 // ============================================================================
 
 pub export fn zrt_input_from_native_scancode(code: u32) callconv(.c) u16 {
-    return @intFromEnum(input_mod.fromNativeScancode(code));
+    return @backingInt(input_mod.fromNativeScancode(code));
 }
 
 // ============================================================================
@@ -800,7 +800,7 @@ pub export fn zrt_dialog_decode_file_uri(
     out_cap: usize,
     out_len: ?*usize,
 ) callconv(.c) i32 {
-    const uri = requiredSlice(uri_ptr, uri_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    const uri = requiredSlice(uri_ptr, uri_len) orelse return @backingInt(ZrtStatus.invalid_arg);
     const decoded = dialog_mod.percentDecodeFileUri(c_alloc, uri) catch |err| return mapError(err);
     defer c_alloc.free(decoded);
     return writeOutString(decoded, out_buf, out_cap, out_len);
@@ -818,8 +818,8 @@ pub export fn zrt_dialog_open_file(
 ) callconv(.c) i32 {
     if (out_cancelled) |c| c.* = false;
     if (out_len) |l| l.* = 0;
-    if (out_buf == null or out_cap == 0) return @intFromEnum(ZrtStatus.invalid_arg);
-    const title_raw = optionalSlice(title_ptr, title_len) orelse return @intFromEnum(ZrtStatus.invalid_arg);
+    if (out_buf == null or out_cap == 0) return @backingInt(ZrtStatus.invalid_arg);
+    const title_raw = optionalSlice(title_ptr, title_len) orelse return @backingInt(ZrtStatus.invalid_arg);
     const title = if (title_raw.len > 0) title_raw else "Open File";
 
     var res = dialog_mod.openFile(c_alloc, .{
@@ -834,7 +834,7 @@ pub export fn zrt_dialog_open_file(
         if (out_buf) |b| {
             if (out_cap > 0) b[0] = 0;
         }
-        return @intFromEnum(ZrtStatus.ok);
+        return @backingInt(ZrtStatus.ok);
     }
 
     if (res.paths.len == 0) {
@@ -844,12 +844,12 @@ pub export fn zrt_dialog_open_file(
     var total_len: usize = 0;
     for (res.paths, 0..) |p, idx| {
         if (idx > 0) {
-            total_len = std.math.add(usize, total_len, 1) catch return @intFromEnum(ZrtStatus.out_of_memory);
+            total_len = std.math.add(usize, total_len, 1) catch return @backingInt(ZrtStatus.out_of_memory);
         }
-        total_len = std.math.add(usize, total_len, p.len) catch return @intFromEnum(ZrtStatus.out_of_memory);
+        total_len = std.math.add(usize, total_len, p.len) catch return @backingInt(ZrtStatus.out_of_memory);
     }
 
-    const joined = c_alloc.alloc(u8, total_len) catch return @intFromEnum(ZrtStatus.out_of_memory);
+    const joined = c_alloc.alloc(u8, total_len) catch return @backingInt(ZrtStatus.out_of_memory);
     defer c_alloc.free(joined);
 
     var pos: usize = 0;
@@ -967,72 +967,72 @@ test "C ABI: version, null-pointer safety, and invalid args" {
     try std.testing.expectEqual(@as(u32, 1), zrt_abi_version());
 
     // Env invalid args
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_env_get(null, 0, null, 0, null));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_env_get_non_empty(null, 4, null, 0, null));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_env_get(null, 0, null, 0, null));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_env_get_non_empty(null, 4, null, 0, null));
     try std.testing.expect(!zrt_env_is_truthy(null, 0));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_env_set(null, 0, null, 0));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_env_unset(null, 0));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_env_set(null, 0, null, 0));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_env_unset(null, 0));
 
     // Dirs invalid args
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_dirs_profile(null, 0, null, 0, null));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_dirs_cache(null, 0, null, 0, null));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_dirs_data(null, 0, null, 0, null));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_dirs_profile(null, 0, null, 0, null));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_dirs_cache(null, 0, null, 0, null));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_dirs_data(null, 0, null, 0, null));
 
     // DynLib invalid args
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_dynlib_open(null, 0, null));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_dynlib_open(null, 0, null));
     var lib: ?*ZrtDynLib = null;
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_dynlib_open(null, 0, &lib));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_dynlib_open(null, 0, &lib));
     zrt_dynlib_close(null);
     try std.testing.expectEqual(@as(?*anyopaque, null), zrt_dynlib_lookup(null, null, 0));
     try std.testing.expectEqual(@as(?*anyopaque, null), zrt_dynlib_lookup_global(null, 0));
 
     // Mem invalid args & zero-length no-op
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_mem_protect(null, 4096, ZRT_PROT_READ));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_mem_protect(null, 0, ZRT_PROT_READ));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_mem_protect(null, 4096, ZRT_PROT_READ));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_mem_protect(null, 0, ZRT_PROT_READ));
     var unaligned_byte: u8 = 0;
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_mem_protect(@ptrCast(&unaligned_byte), 0, ZRT_PROT_READ));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_mem_protect(@ptrCast(&unaligned_byte), 4096, 0xFF));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_mem_protect(@ptrCast(&unaligned_byte), 0, ZRT_PROT_READ));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_mem_protect(@ptrCast(&unaligned_byte), 4096, 0xFF));
 
     // Fs invalid args & bad handles
     var f: ?*ZrtFile = null;
     var st: ZrtFileStat = .{};
     var nread: usize = 0;
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_fs_open_read_nofollow(null, 0, &f));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_fs_open_write_create(null, 0, 0o600, &f));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_fs_open_read_nofollow(null, 0, &f));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_fs_open_write_create(null, 0, 0o600, &f));
     zrt_fs_close(null);
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.bad_handle), zrt_fs_read(null, null, 0, &nread));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.bad_handle), zrt_fs_write_all(null, null, 0));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.bad_handle), zrt_fs_stat_fd(null, &st));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_fs_stat_path(null, 0, &st));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_fs_create_dir_all(null, 0));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_fs_chmod_owner_only(null, 0, false));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_fs_atomic_copy_file(null, 0, null, 0));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_fs_append_file(null, 0, null, 0));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_fs_unlink(null, 0));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_fs_rename(null, 0, null, 0));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.bad_handle), zrt_fs_read(null, null, 0, &nread));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.bad_handle), zrt_fs_write_all(null, null, 0));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.bad_handle), zrt_fs_stat_fd(null, &st));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_fs_stat_path(null, 0, &st));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_fs_create_dir_all(null, 0));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_fs_chmod_owner_only(null, 0, false));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_fs_atomic_copy_file(null, 0, null, 0));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_fs_append_file(null, 0, null, 0));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_fs_unlink(null, 0));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_fs_rename(null, 0, null, 0));
 
     // Signal invalid args
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_signal_install_crash_handler(null, 0));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_signal_install_crash_handler(null, 0));
 
     // Process invalid write
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_write_stdout(null, 4));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_write_stderr(null, 4));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_process_write_stdout(null, 0));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_process_write_stderr(null, 0));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_process_write_stdout(null, 4));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_process_write_stderr(null, 4));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_process_write_stdout(null, 0));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_process_write_stderr(null, 0));
 }
 
 test "C ABI: buffer-too-small size query and retry (env, dirs, process, dynlib)" {
     // Process uid/user tag query + retry
     var req_len: usize = 0;
     try std.testing.expectEqual(
-        @intFromEnum(ZrtStatus.buffer_too_small),
+        @backingInt(ZrtStatus.buffer_too_small),
         zrt_process_uid_or_user_tag(null, 0, &req_len),
     );
     try std.testing.expect(req_len > 0);
     var tag_buf: [256]u8 = undefined;
     var actual_len: usize = 0;
     try std.testing.expectEqual(
-        @intFromEnum(ZrtStatus.ok),
+        @backingInt(ZrtStatus.ok),
         zrt_process_uid_or_user_tag(&tag_buf, req_len + 1, &actual_len),
     );
     try std.testing.expectEqual(req_len, actual_len);
@@ -1041,17 +1041,17 @@ test "C ABI: buffer-too-small size query and retry (env, dirs, process, dynlib)"
     // Dynlib shared ext query + retry
     var ext_len: usize = 0;
     try std.testing.expectEqual(
-        @intFromEnum(ZrtStatus.buffer_too_small),
+        @backingInt(ZrtStatus.buffer_too_small),
         zrt_dynlib_shared_ext(null, 0, &ext_len),
     );
     try std.testing.expect(ext_len >= 3);
     var ext_buf: [16]u8 = undefined;
     try std.testing.expectEqual(
-        @intFromEnum(ZrtStatus.buffer_too_small),
+        @backingInt(ZrtStatus.buffer_too_small),
         zrt_dynlib_shared_ext(&ext_buf, ext_len, &ext_len),
     );
     try std.testing.expectEqual(
-        @intFromEnum(ZrtStatus.ok),
+        @backingInt(ZrtStatus.ok),
         zrt_dynlib_shared_ext(&ext_buf, ext_len + 1, &ext_len),
     );
     try std.testing.expectEqual(@as(u8, '.'), ext_buf[0]);
@@ -1060,29 +1060,29 @@ test "C ABI: buffer-too-small size query and retry (env, dirs, process, dynlib)"
     // Env set / get / get_non_empty / is_truthy / unset
     const key = "ZRT_C_ABI_UNIT_TEST_KEY";
     const val = "true";
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_env_set(key.ptr, key.len, val.ptr, val.len));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_env_set(key.ptr, key.len, val.ptr, val.len));
     defer _ = zrt_env_unset(key.ptr, key.len);
 
     try std.testing.expect(zrt_env_is_truthy(key.ptr, key.len));
 
     var env_len: usize = 0;
     try std.testing.expectEqual(
-        @intFromEnum(ZrtStatus.buffer_too_small),
+        @backingInt(ZrtStatus.buffer_too_small),
         zrt_env_get(key.ptr, key.len, null, 0, &env_len),
     );
     try std.testing.expectEqual(@as(usize, 4), env_len);
 
     var env_buf: [16]u8 = undefined;
     try std.testing.expectEqual(
-        @intFromEnum(ZrtStatus.ok),
+        @backingInt(ZrtStatus.ok),
         zrt_env_get_non_empty(key.ptr, key.len, &env_buf, env_buf.len, &env_len),
     );
     try std.testing.expectEqualStrings("true", env_buf[0..env_len]);
     try std.testing.expectEqual(@as(u8, 0), env_buf[env_len]);
 
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_env_unset(key.ptr, key.len));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_env_unset(key.ptr, key.len));
     try std.testing.expectEqual(
-        @intFromEnum(ZrtStatus.not_found),
+        @backingInt(ZrtStatus.not_found),
         zrt_env_get(key.ptr, key.len, &env_buf, env_buf.len, &env_len),
     );
     try std.testing.expect(!zrt_env_is_truthy(key.ptr, key.len));
@@ -1091,24 +1091,24 @@ test "C ABI: buffer-too-small size query and retry (env, dirs, process, dynlib)"
     const app = "zrt-cabi-test";
     var dir_buf: [512]u8 = undefined;
     var dir_len: usize = 0;
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_dirs_temp(&dir_buf, dir_buf.len, &dir_len));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_dirs_temp(&dir_buf, dir_buf.len, &dir_len));
     try std.testing.expect(dir_len > 0);
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_dirs_current(&dir_buf, dir_buf.len, &dir_len));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_dirs_current(&dir_buf, dir_buf.len, &dir_len));
     try std.testing.expect(dir_len > 0);
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_dirs_profile(app.ptr, app.len, &dir_buf, dir_buf.len, &dir_len));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_dirs_profile(app.ptr, app.len, &dir_buf, dir_buf.len, &dir_len));
     try std.testing.expect(dir_len > 0);
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_dirs_cache(app.ptr, app.len, &dir_buf, dir_buf.len, &dir_len));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_dirs_cache(app.ptr, app.len, &dir_buf, dir_buf.len, &dir_len));
     try std.testing.expect(dir_len > 0);
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_dirs_data(app.ptr, app.len, &dir_buf, dir_buf.len, &dir_len));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_dirs_data(app.ptr, app.len, &dir_buf, dir_buf.len, &dir_len));
     try std.testing.expect(dir_len > 0);
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_dirs_downloads(&dir_buf, dir_buf.len, &dir_len));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_dirs_downloads(&dir_buf, dir_buf.len, &dir_len));
     try std.testing.expect(dir_len > 0);
 }
 
 test "C ABI: fs open, write, append, read, stat, atomic_copy, rename, unlink" {
     var tmp_buf: [512]u8 = undefined;
     var tmp_len: usize = 0;
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_dirs_temp(&tmp_buf, tmp_buf.len, &tmp_len));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_dirs_temp(&tmp_buf, tmp_buf.len, &tmp_len));
     const tmp = tmp_buf[0..tmp_len];
 
     var path_a_buf: [600]u8 = undefined;
@@ -1124,41 +1124,41 @@ test "C ABI: fs open, write, append, read, stat, atomic_copy, rename, unlink" {
 
     // Create & write
     var wf: ?*ZrtFile = null;
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_fs_open_write_create(path_a.ptr, path_a.len, 0o600, &wf));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_fs_open_write_create(path_a.ptr, path_a.len, 0o600, &wf));
     try std.testing.expect(wf != null);
     const payload = "zrt-c-abi";
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_fs_write_all(wf, payload.ptr, payload.len));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_fs_write_all(wf, payload.ptr, payload.len));
     zrt_fs_close(wf);
 
     // Append
     const suffix = "-ok";
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_fs_append_file(path_a.ptr, path_a.len, suffix.ptr, suffix.len));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_fs_append_file(path_a.ptr, path_a.len, suffix.ptr, suffix.len));
 
     // Open read, stat_fd, read
     var rf: ?*ZrtFile = null;
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_fs_open_read_nofollow(path_a.ptr, path_a.len, &rf));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_fs_open_read_nofollow(path_a.ptr, path_a.len, &rf));
     defer zrt_fs_close(rf);
 
     var st_fd: ZrtFileStat = .{};
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_fs_stat_fd(rf, &st_fd));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_fs_stat_fd(rf, &st_fd));
     try std.testing.expectEqual(@as(u64, 12), st_fd.size);
     try std.testing.expectEqual(@as(u8, 1), st_fd.is_regular);
 
     var rbuf: [32]u8 = undefined;
     var nread: usize = 0;
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_fs_read(rf, &rbuf, rbuf.len, &nread));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_fs_read(rf, &rbuf, rbuf.len, &nread));
     try std.testing.expectEqualStrings("zrt-c-abi-ok", rbuf[0..nread]);
 
     // Atomic copy + stat_path + rename + unlink
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_fs_atomic_copy_file(path_a.ptr, path_a.len, path_b.ptr, path_b.len));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_fs_atomic_copy_file(path_a.ptr, path_a.len, path_b.ptr, path_b.len));
     var st_path: ZrtFileStat = .{};
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_fs_stat_path(path_b.ptr, path_b.len, &st_path));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_fs_stat_path(path_b.ptr, path_b.len, &st_path));
     try std.testing.expectEqual(@as(u64, 12), st_path.size);
 
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_fs_rename(path_b.ptr, path_b.len, path_c.ptr, path_c.len));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.not_found), zrt_fs_stat_path(path_b.ptr, path_b.len, &st_path));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_fs_stat_path(path_c.ptr, path_c.len, &st_path));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_fs_unlink(path_c.ptr, path_c.len));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_fs_rename(path_b.ptr, path_b.len, path_c.ptr, path_c.len));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.not_found), zrt_fs_stat_path(path_b.ptr, path_b.len, &st_path));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_fs_stat_path(path_c.ptr, path_c.len, &st_path));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_fs_unlink(path_c.ptr, path_c.len));
 }
 
 test "C ABI: time, mem, dynlib global lookup, input, font_cache, log" {
@@ -1175,16 +1175,16 @@ test "C ABI: time, mem, dynlib global lookup, input, font_cache, log" {
     const page_sz = zrt_mem_page_size();
     const pages = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(4096), page_sz * 2);
     defer std.heap.page_allocator.free(pages);
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_mem_protect(@ptrCast(pages.ptr), page_sz, ZRT_PROT_READ));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_mem_protect(@ptrCast(pages.ptr), page_sz, ZRT_PROT_READ | ZRT_PROT_WRITE));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_mem_protect(@ptrCast(pages.ptr), page_sz, ZRT_PROT_READ));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_mem_protect(@ptrCast(pages.ptr), page_sz, ZRT_PROT_READ | ZRT_PROT_WRITE));
     // Unaligned pointer crossing into second page rounds down to page boundary and covers [aligned_start, ptr + len)
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_mem_protect(@ptrCast(pages.ptr + 137), page_sz, ZRT_PROT_READ));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_mem_protect(@ptrCast(pages.ptr + 137), page_sz, ZRT_PROT_READ | ZRT_PROT_WRITE));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_mem_protect(@ptrCast(pages.ptr + 137), page_sz, ZRT_PROT_READ));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_mem_protect(@ptrCast(pages.ptr + 137), page_sz, ZRT_PROT_READ | ZRT_PROT_WRITE));
 
     if (builtin.os.tag == .linux) {
         const sym = "malloc";
         try std.testing.expect(zrt_dynlib_lookup_global(sym.ptr, sym.len) != null);
-        try std.testing.expectEqual(@intFromEnum(types.KeyCode.escape), zrt_input_from_native_scancode(1));
+        try std.testing.expectEqual(@backingInt(types.KeyCode.escape), zrt_input_from_native_scancode(1));
     }
 
     zrt_font_cache_prewarm();
@@ -1195,16 +1195,15 @@ test "C ABI: time, mem, dynlib global lookup, input, font_cache, log" {
     zrt_log_write(99, null, 0, null, 0);
 }
 
-
 test "C ABI: process decode_wait_status, poll_read_pipe/poll_exit_pipe invalid args, dialog decode_file_uri" {
     // decode_wait_status
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_decode_wait_status(0, null));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_process_decode_wait_status(0, null));
     var st: ZrtExitStatus = .{};
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_process_decode_wait_status(42 << 8, &st));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_process_decode_wait_status(42 << 8, &st));
     try std.testing.expectEqual(ZRT_EXIT_EXITED, st.kind);
     try std.testing.expectEqual(@as(i32, 42), st.code);
 
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_process_decode_wait_status(11, &st));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_process_decode_wait_status(11, &st));
     try std.testing.expectEqual(ZRT_EXIT_SIGNALED, st.kind);
     try std.testing.expectEqual(@as(i32, 11), st.code);
 
@@ -1212,32 +1211,32 @@ test "C ABI: process decode_wait_status, poll_read_pipe/poll_exit_pipe invalid a
     var pstate: u8 = 0;
     var pread: usize = 0;
     var pbuf: [8]u8 = undefined;
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_poll_read_pipe(0, &pbuf, pbuf.len, 0, null, &pread));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_poll_read_pipe(0, null, 8, 0, &pstate, &pread));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_poll_read_pipe(0, &pbuf, 0, 0, &pstate, &pread));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_poll_read_pipe(0, &pbuf, pbuf.len, -1, &pstate, &pread));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.bad_handle), zrt_process_poll_read_pipe(-1, &pbuf, pbuf.len, 0, &pstate, &pread));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_process_poll_read_pipe(0, &pbuf, pbuf.len, 0, null, &pread));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_process_poll_read_pipe(0, null, 8, 0, &pstate, &pread));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_process_poll_read_pipe(0, &pbuf, 0, 0, &pstate, &pread));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_process_poll_read_pipe(0, &pbuf, pbuf.len, -1, &pstate, &pread));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.bad_handle), zrt_process_poll_read_pipe(-1, &pbuf, pbuf.len, 0, &pstate, &pread));
 
     var ready: bool = false;
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_poll_exit_pipe(0, 0, null, &st));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_poll_exit_pipe(0, 0, &ready, null));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_process_poll_exit_pipe(0, -1, &ready, &st));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.bad_handle), zrt_process_poll_exit_pipe(-1, 0, &ready, &st));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_process_poll_exit_pipe(0, 0, null, &st));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_process_poll_exit_pipe(0, 0, &ready, null));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_process_poll_exit_pipe(0, -1, &ready, &st));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.bad_handle), zrt_process_poll_exit_pipe(-1, 0, &ready, &st));
 
     // dialog decode_file_uri
     const uri = "file:///tmp/my%20file.txt";
     var ulen: usize = 0;
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_dialog_decode_file_uri(null, 0, null, 0, null));
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.buffer_too_small), zrt_dialog_decode_file_uri(uri.ptr, uri.len, null, 0, &ulen));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_dialog_decode_file_uri(null, 0, null, 0, null));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.buffer_too_small), zrt_dialog_decode_file_uri(uri.ptr, uri.len, null, 0, &ulen));
     try std.testing.expectEqual(@as(usize, 16), ulen);
 
     var ubuf: [32]u8 = undefined;
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.ok), zrt_dialog_decode_file_uri(uri.ptr, uri.len, &ubuf, ubuf.len, &ulen));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_dialog_decode_file_uri(uri.ptr, uri.len, &ubuf, ubuf.len, &ulen));
     try std.testing.expectEqualStrings("/tmp/my file.txt", ubuf[0..ulen]);
     try std.testing.expectEqual(@as(u8, 0), ubuf[ulen]);
 
     const bad_uri = "file:///tmp/bad%00.txt";
-    try std.testing.expectEqual(@intFromEnum(ZrtStatus.invalid_arg), zrt_dialog_decode_file_uri(bad_uri.ptr, bad_uri.len, &ubuf, ubuf.len, &ulen));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_dialog_decode_file_uri(bad_uri.ptr, bad_uri.len, &ubuf, ubuf.len, &ulen));
 }
 
 test "C ABI: audit regressions (dialog null/zero cap, loop null events & negative fd, unaligned handles)" {
@@ -1246,18 +1245,18 @@ test "C ABI: audit regressions (dialog null/zero cap, loop null events & negativ
     var cancelled: bool = true;
     var dbuf: [16]u8 = undefined;
     try std.testing.expectEqual(
-        @intFromEnum(ZrtStatus.invalid_arg),
+        @backingInt(ZrtStatus.invalid_arg),
         zrt_dialog_open_file(null, 0, false, false, null, 0, &dlen, &cancelled),
     );
     try std.testing.expectEqual(@as(usize, 0), dlen);
     try std.testing.expect(!cancelled);
 
     try std.testing.expectEqual(
-        @intFromEnum(ZrtStatus.invalid_arg),
+        @backingInt(ZrtStatus.invalid_arg),
         zrt_dialog_open_file(null, 0, false, false, null, 64, &dlen, &cancelled),
     );
     try std.testing.expectEqual(
-        @intFromEnum(ZrtStatus.invalid_arg),
+        @backingInt(ZrtStatus.invalid_arg),
         zrt_dialog_open_file(null, 0, false, false, &dbuf, 0, &dlen, &cancelled),
     );
 
@@ -1272,7 +1271,7 @@ test "C ABI: audit regressions (dialog null/zero cap, loop null events & negativ
     try std.testing.expectEqual(@as(i32, 0), zr_loop_poll(l, null, 0, 0));
 
     // Finding #15: unaligned opaque handle pointers rejected without UB/panic
-    var raw_storage: [16]u8 align(16) = [_]u8{0} ** 16;
+    var raw_storage: [16]u8 align(16) = @splat(0);
     const unaligned_addr: usize = @intFromPtr(&raw_storage[1]);
     const bad_file: *ZrtFile = @ptrFromInt(unaligned_addr);
     const bad_lib: *ZrtDynLib = @ptrFromInt(unaligned_addr);
@@ -1280,8 +1279,8 @@ test "C ABI: audit regressions (dialog null/zero cap, loop null events & negativ
 
     if (@alignOf(FileBox) > 1) {
         var nread: usize = 0;
-        try std.testing.expectEqual(@intFromEnum(ZrtStatus.bad_handle), zrt_fs_read(bad_file, &dbuf, dbuf.len, &nread));
-        try std.testing.expectEqual(@intFromEnum(ZrtStatus.bad_handle), zrt_fs_write_all(bad_file, &dbuf, 1));
+        try std.testing.expectEqual(@backingInt(ZrtStatus.bad_handle), zrt_fs_read(bad_file, &dbuf, dbuf.len, &nread));
+        try std.testing.expectEqual(@backingInt(ZrtStatus.bad_handle), zrt_fs_write_all(bad_file, &dbuf, 1));
         zrt_fs_close(bad_file);
     }
     if (@alignOf(DynLibBox) > 1) {
