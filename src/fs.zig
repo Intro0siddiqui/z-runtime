@@ -24,6 +24,7 @@ comptime {
         "openWriteCreate",
         "close",
         "read",
+        "seek",
         "writeAll",
         "statFd",
         "statPath",
@@ -58,6 +59,11 @@ pub fn close(handle: *Handle) void {
 /// Reads up to `buf.len` bytes from `handle`. Returns 0 on EOF.
 pub fn read(handle: Handle, buf: []u8) !usize {
     return os_impl.read(handle, buf);
+}
+
+/// Seeks `handle` to absolute byte `offset` (>= 0) from the start of the file.
+pub fn seek(handle: Handle, offset: i64) !u64 {
+    return os_impl.seek(handle, offset);
 }
 
 /// Writes all bytes in `bytes` to `handle`, looping on partial writes.

@@ -36,7 +36,8 @@ pub const FsError = error{
 };
 
 fn currentErrno() std.c.E {
-    return std.enums.fromInt(std.c.E, @intCast(std.c._errno().*)) orelse .INVAL;
+    const raw: @typeInfo(std.c.E).@"enum".tag_type = std.math.cast(@typeInfo(std.c.E).@"enum".tag_type, std.c._errno().*) orelse return .INVAL;
+    return std.enums.fromInt(std.c.E, raw) orelse .INVAL;
 }
 
 fn mapErrno(err: std.c.E, fallback: FsError) FsError {
@@ -137,6 +138,15 @@ pub fn read(handle: Handle, buf: []u8) !usize {
         if (e == .INTR) continue;
         return mapErrno(e, error.ReadFailed);
     }
+}
+
+/// Seeks `handle` to absolute byte `offset` (>= 0) from the start of the file.
+pub fn seek(handle: Handle, offset: i64) !u64 {
+    if (!handle.isValid()) return error.BadFileDescriptor;
+    if (offset < 0) return error.InvalidPath;
+    const rc = std.c.lseek(handle.raw(), @intCast(offset), std.c.SEEK.SET);
+    if (rc < 0) return mapErrno(currentErrno(), error.SystemError);
+    return @intCast(rc);
 }
 
 /// Writes all bytes in `bytes` to `handle`, looping on partial writes and `EINTR`.

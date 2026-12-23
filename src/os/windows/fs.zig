@@ -109,12 +109,20 @@ extern "kernel32" fn ReadFile(
     lpNumberOfBytesRead: ?*u32,
     lpOverlapped: ?*anyopaque,
 ) callconv(.winapi) c_int;
+const FILE_BEGIN: u32 = 0;
+
 extern "kernel32" fn WriteFile(
     hFile: windows.HANDLE,
     lpBuffer: [*]const u8,
     nNumberOfBytesToWrite: u32,
     lpNumberOfBytesWritten: ?*u32,
     lpOverlapped: ?*anyopaque,
+) callconv(.winapi) c_int;
+extern "kernel32" fn SetFilePointerEx(
+    hFile: windows.HANDLE,
+    liDistanceToMove: i64,
+    lpNewFilePointer: ?*i64,
+    dwMoveMethod: u32,
 ) callconv(.winapi) c_int;
 extern "kernel32" fn GetFileInformationByHandle(
     hFile: windows.HANDLE,
@@ -297,6 +305,18 @@ pub fn read(handle: Handle, buf: []u8) !usize {
         return mapWinError(GetLastError());
     }
     return @as(usize, bytes_read);
+}
+
+/// Seeks `handle` to absolute byte `offset` (>= 0) from the start of the file.
+pub fn seek(handle: Handle, offset: i64) !u64 {
+    if (!handle.isValid()) return error.BadFileDescriptor;
+    if (offset < 0) return error.InvalidPath;
+    var new_pos: i64 = 0;
+    if (SetFilePointerEx(handle.raw(), offset, &new_pos, FILE_BEGIN) == 0) {
+        return mapWinError(GetLastError());
+    }
+    if (new_pos < 0) return error.Unexpected;
+    return @intCast(new_pos);
 }
 
 /// Writes all bytes in `bytes` to `handle`, looping on partial writes.

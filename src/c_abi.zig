@@ -631,6 +631,20 @@ pub export fn zrt_fs_read(
     return @backingInt(ZrtStatus.ok);
 }
 
+pub export fn zrt_fs_seek(
+    file: ?*ZrtFile,
+    offset: i64,
+    out_pos: ?*u64,
+) callconv(.c) i32 {
+    if (out_pos) |pos_ptr| pos_ptr.* = 0;
+    const box = asFileBox(file) orelse return @backingInt(ZrtStatus.bad_handle);
+    if (offset < 0) return @backingInt(ZrtStatus.invalid_arg);
+
+    const pos = fs_mod.seek(box.handle, offset) catch |err| return mapError(err);
+    if (out_pos) |pos_ptr| pos_ptr.* = pos;
+    return @backingInt(ZrtStatus.ok);
+}
+
 pub export fn zrt_fs_write_all(
     file: ?*ZrtFile,
     data_ptr: ?[*]const u8,
@@ -1001,6 +1015,8 @@ test "C ABI: version, null-pointer safety, and invalid args" {
     try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_fs_open_write_create(null, 0, 0o600, &f));
     zrt_fs_close(null);
     try std.testing.expectEqual(@backingInt(ZrtStatus.bad_handle), zrt_fs_read(null, null, 0, &nread));
+    var seek_pos: u64 = 0;
+    try std.testing.expectEqual(@backingInt(ZrtStatus.bad_handle), zrt_fs_seek(null, 0, &seek_pos));
     try std.testing.expectEqual(@backingInt(ZrtStatus.bad_handle), zrt_fs_write_all(null, null, 0));
     try std.testing.expectEqual(@backingInt(ZrtStatus.bad_handle), zrt_fs_stat_fd(null, &st));
     try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_fs_stat_path(null, 0, &st));

@@ -142,6 +142,17 @@ pub fn read(handle: Handle, buf: []u8) Error!usize {
     }
 }
 
+/// Seeks `handle` to absolute byte `offset` (>= 0) from the start of the file.
+pub fn seek(handle: Handle, offset: i64) Error!u64 {
+    if (!handle.isValid()) return error.BadFileDescriptor;
+    if (offset < 0) return error.InvalidArgument;
+    const rc = linux.lseek(handle.raw(), offset, linux.SEEK.SET);
+    switch (linux.errno(rc)) {
+        .SUCCESS => return @intCast(rc),
+        else => |e| return mapErrno(e),
+    }
+}
+
 /// Writes all bytes in `bytes` to `handle`, looping on partial writes and `EINTR`.
 pub fn writeAll(handle: Handle, bytes: []const u8) Error!void {
     if (!handle.isValid()) return error.BadFileDescriptor;

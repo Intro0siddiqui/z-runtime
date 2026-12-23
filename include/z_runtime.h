@@ -247,6 +247,9 @@ ZRT_API void zrt_fs_close(ZrtFile *file);
 /* Reads up to `buf_len` bytes from `file`. Writes bytes read (0 on EOF) to `*out_read`. */
 ZRT_API int32_t zrt_fs_read(ZrtFile *file, uint8_t *out_buf, size_t buf_len, size_t *out_read);
 
+/* Seeks `file` to absolute byte `offset` (>= 0). Writes new position to `*out_pos` (if non-NULL). */
+ZRT_API int32_t zrt_fs_seek(ZrtFile *file, int64_t offset, uint64_t *out_pos);
+
 /* Writes all `data_len` bytes to `file`. */
 ZRT_API int32_t zrt_fs_write_all(ZrtFile *file, const uint8_t *data_ptr, size_t data_len);
 
