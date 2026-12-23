@@ -47,14 +47,17 @@ pub fn writeText(text: []const u8) Error!void {
 
     if (EmptyClipboard() == 0) return error.ClipboardUnavailable;
 
-    const hmem = GlobalAlloc(GMEM_MOVEABLE, text.len + 1) orelse return error.OutOfMemory;
+    if (text.len == std.math.maxInt(usize)) return error.OutOfMemory;
+    const alloc_len = text.len + 1;
+    const hmem = GlobalAlloc(GMEM_MOVEABLE, alloc_len) orelse return error.OutOfMemory;
     const raw_dst = GlobalLock(hmem) orelse {
         _ = GlobalFree(hmem);
         return error.OutOfMemory;
     };
     const dst: [*]u8 = @ptrCast(raw_dst);
-    if (text.len > 0) @memcpy(dst[0..text.len], text);
-    dst[text.len] = 0;
+    const copy_len = @min(text.len, alloc_len - 1);
+    if (copy_len > 0) @memcpy(dst[0..copy_len], text[0..copy_len]);
+    dst[copy_len] = 0;
     _ = GlobalUnlock(hmem);
 
     // On success, the clipboard takes ownership of `hmem`.
