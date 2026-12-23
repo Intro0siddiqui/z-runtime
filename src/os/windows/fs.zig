@@ -578,3 +578,55 @@ pub fn readDir(allocator: std.mem.Allocator, path: []const u8) ![]types.DirEntry
 
     return entries.toOwnedSlice(allocator);
 }
+
+/// Allocation-free callback-based directory iteration using `FindFirstFileW`/`FindNextFileW`.
+/// Explicitly validates path existence and directory type via `statPath` first so
+/// missing paths, non-directories, and permission errors are never masked as empty dirs.
+/// Skips `.` and `..`. Stops early without error if `cb` returns `false`.
+pub fn listDir(path: []const u8, cb: types.DirEntryCallback, ctx: ?*anyopaque) !void {
+    const st = try statPath(path);
+    if (!st.is_dir) return error.NotDir;
+
+    var pattern_buf = safety.BoundedBuf(512).init();
+    try pattern_buf.appendSlice(path);
+    if (path[path.len - 1] != '\\' and path[path.len - 1] != '/') {
+        try pattern_buf.appendByte('\\');
+    }
+    try pattern_buf.appendByte('*');
+
+    var pattern_w_buf: [512]u16 = undefined;
+    const pattern_w = try utf8ToUtf16LeZ(&pattern_w_buf, pattern_buf.slice());
+
+    var find_data: WIN32_FIND_DATAW = undefined;
+    const find_handle = FindFirstFileW(pattern_w.ptr, &find_data);
+    if (find_handle == windows.INVALID_HANDLE_VALUE) {
+        const err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND or err == ERROR_NO_MORE_FILES) {
+            return;
+        }
+        return mapWinError(err);
+    }
+    defer _ = FindClose(find_handle);
+
+    // Max 260 UTF-16 code units encodes to at most 260 * 3 (BMP) or 130 * 4 (surrogates) bytes.
+    var name_utf8_buf: [1040]u8 = undefined;
+    while (true) {
+        const name_w = std.mem.sliceTo(&find_data.cFileName, 0);
+        const is_dot = (name_w.len == 1 and name_w[0] == '.') or
+            (name_w.len == 2 and name_w[0] == '.' and name_w[1] == '.');
+        if (!is_dot) {
+            const utf8_len = try std.unicode.utf16LeToUtf8(&name_utf8_buf, name_w);
+            const name_utf8 = name_utf8_buf[0..utf8_len];
+
+            const is_symlink = (find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            const is_dir = !is_symlink and (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if (!cb(ctx, name_utf8, is_dir, is_symlink)) return;
+        }
+
+        if (FindNextFileW(find_handle, &find_data) == 0) {
+            const err = GetLastError();
+            if (err == ERROR_NO_MORE_FILES) break;
+            return mapWinError(err);
+        }
+    }
+}

@@ -368,3 +368,32 @@ pub fn readDir(allocator: std.mem.Allocator, path: []const u8) ![]types.DirEntry
 
     return entries.toOwnedSlice(allocator);
 }
+
+/// Allocation-free callback-based directory iteration using `opendir`/`readdir`.
+/// Skips `.` and `..`. Stops early without error if `cb` returns `false`.
+pub fn listDir(path: []const u8, cb: types.DirEntryCallback, ctx: ?*anyopaque) !void {
+    const zpath = try toZPath(path);
+    const dir = std.c.opendir(zpath.sliceZ().ptr) orelse {
+        return mapErrno(currentErrno(), error.OpenDirFailed);
+    };
+    defer _ = std.c.closedir(dir);
+
+    while (true) {
+        std.c._errno().* = 0;
+        const ent = std.c.readdir(dir) orelse {
+            const err_num = std.c._errno().*;
+            if (err_num != 0) {
+                return mapErrno(currentErrno(), error.ReadFailed);
+            }
+            break;
+        };
+
+        const name_slice: []const u8 = ent.name[0..ent.namlen];
+        if (std.mem.eql(u8, name_slice, ".") or std.mem.eql(u8, name_slice, "..")) {
+            continue;
+        }
+        const is_dir = ent.type == std.c.DT.DIR;
+        const is_symlink = ent.type == std.c.DT.LNK;
+        if (!cb(ctx, name_slice, is_dir, is_symlink)) return;
+    }
+}

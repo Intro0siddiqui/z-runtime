@@ -9,6 +9,7 @@ const types = @import("types.zig");
 pub const FileStat = types.FileStat;
 pub const DirEntry = types.DirEntry;
 pub const DirEntryKind = types.DirEntryKind;
+pub const DirEntryCallback = types.DirEntryCallback;
 
 const os_impl = switch (builtin.os.tag) {
     .linux => @import("os/linux/fs.zig"),
@@ -35,6 +36,7 @@ comptime {
         "unlink",
         "rename",
         "readDir",
+        "listDir",
     });
 }
 
@@ -122,4 +124,11 @@ pub fn freeDirEntries(allocator: std.mem.Allocator, entries: []DirEntry) void {
         allocator.free(entry.name);
     }
     allocator.free(entries);
+}
+
+/// Allocation-free callback-based directory iteration skipping `.` and `..`.
+/// Calls `cb(ctx, name, is_dir, is_symlink)` for each entry. Stops early and
+/// returns without error if `cb` returns `false`.
+pub fn listDir(path: []const u8, cb: DirEntryCallback, ctx: ?*anyopaque) !void {
+    return os_impl.listDir(path, cb, ctx);
 }

@@ -280,6 +280,33 @@ ZRT_API int32_t zrt_fs_unlink(const char *path_ptr, size_t path_len);
 ZRT_API int32_t zrt_fs_rename(const char *old_ptr, size_t old_len,
                               const char *new_ptr, size_t new_len);
 
+/*
+ * Callback invoked for each non-dot directory entry by `zrt_fs_list_dir`.
+ * `name_ptr`/`name_len` is valid only for the duration of the callback and is
+ * not guaranteed to be NUL-terminated. Return 0 to continue iteration, or any
+ * non-zero value to stop early (in which case `zrt_fs_list_dir` returns ZRT_OK).
+ */
+typedef int32_t (*ZrtFsDirEntryCallback)(
+    void *ctx,
+    const char *name_ptr,
+    size_t name_len,
+    uint8_t is_dir,
+    uint8_t is_symlink
+);
+
+/*
+ * Lists non-dot entries in directory `path` without heap allocation.
+ * Skips `.` and `..`. Stops early and returns ZRT_OK if `cb` returns non-zero.
+ * Returns ZRT_ERR_INVALID_ARG on NULL/empty path, NULL `cb`, or non-directory,
+ * ZRT_ERR_NOT_FOUND if `path` does not exist, ZRT_ERR_ACCESS_DENIED on EACCES/EPERM.
+ */
+ZRT_API int32_t zrt_fs_list_dir(
+    const char *path_ptr,
+    size_t path_len,
+    ZrtFsDirEntryCallback cb,
+    void *ctx
+);
+
 /* ============================================================================
  * Signal / Crash Handler
  * ============================================================================ */

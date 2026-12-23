@@ -747,6 +747,49 @@ pub export fn zrt_fs_rename(
     return @backingInt(ZrtStatus.ok);
 }
 
+pub const ZrtFsDirEntryCallback = *const fn (
+    ctx: ?*anyopaque,
+    name_ptr: [*]const u8,
+    name_len: usize,
+    is_dir: u8,
+    is_symlink: u8,
+) callconv(.c) i32;
+
+const ListDirAdapter = struct {
+    cb: ZrtFsDirEntryCallback,
+    ctx: ?*anyopaque,
+
+    fn trampoline(raw_ctx: ?*anyopaque, name: []const u8, is_dir: bool, is_symlink: bool) bool {
+        const self: *ListDirAdapter = @ptrCast(@alignCast(raw_ctx orelse return false));
+        const rc = self.cb(
+            self.ctx,
+            name.ptr,
+            name.len,
+            if (is_dir) 1 else 0,
+            if (is_symlink) 1 else 0,
+        );
+        return rc == 0;
+    }
+};
+
+/// Lists non-dot entries in directory `path` without heap allocation.
+/// Stops early and returns `ZRT_OK` when `cb` returns a non-zero value.
+pub export fn zrt_fs_list_dir(
+    path_ptr: ?[*]const u8,
+    path_len: usize,
+    cb: ?ZrtFsDirEntryCallback,
+    ctx: ?*anyopaque,
+) callconv(.c) i32 {
+    const path = requiredSlice(path_ptr, path_len) orelse return @backingInt(ZrtStatus.invalid_arg);
+    const callback = cb orelse return @backingInt(ZrtStatus.invalid_arg);
+    var adapter: ListDirAdapter = .{
+        .cb = callback,
+        .ctx = ctx,
+    };
+    fs_mod.listDir(path, ListDirAdapter.trampoline, @ptrCast(&adapter)) catch |err| return mapError(err);
+    return @backingInt(ZrtStatus.ok);
+}
+
 // ============================================================================
 // Signal / Crash Handler
 // ============================================================================
@@ -1309,4 +1352,112 @@ test "C ABI: audit regressions (dialog null/zero cap, loop null events & negativ
         try std.testing.expectEqual(@as(i32, -1), zr_loop_poll(bad_loop, null, 0, 0));
         zr_loop_destroy(bad_loop);
     }
+}
+
+test "C ABI: zrt_fs_list_dir (entries, is_dir, dot skip, early stop, errors, null checks)" {
+    const State = struct {
+        seen_file_a: bool = false,
+        seen_file_b: bool = false,
+        seen_subdir: bool = false,
+        seen_dot: bool = false,
+        count: usize = 0,
+        stop_after: usize = 0,
+
+        fn onEntry(
+            raw_ctx: ?*anyopaque,
+            name_ptr: [*]const u8,
+            name_len: usize,
+            is_dir: u8,
+            is_symlink: u8,
+        ) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx orelse return 1));
+            const name = name_ptr[0..name_len];
+            self.count += 1;
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
+                self.seen_dot = true;
+            } else if (std.mem.eql(u8, name, "alpha.txt") and is_dir == 0 and is_symlink == 0) {
+                self.seen_file_a = true;
+            } else if (std.mem.eql(u8, name, "beta.txt") and is_dir == 0 and is_symlink == 0) {
+                self.seen_file_b = true;
+            } else if (std.mem.eql(u8, name, "subdir") and is_dir == 1 and is_symlink == 0) {
+                self.seen_subdir = true;
+            }
+            if (self.stop_after > 0 and self.count >= self.stop_after) {
+                return 1;
+            }
+            return 0;
+        }
+    };
+
+    // Null-pointer and empty-path checks
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_fs_list_dir(null, 0, State.onEntry, null));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_fs_list_dir(null, 4, State.onEntry, null));
+    const missing = "/tmp/zrt_cabi_definitely_missing_dir_123456";
+    try std.testing.expectEqual(@backingInt(ZrtStatus.invalid_arg), zrt_fs_list_dir(missing.ptr, missing.len, null, null));
+    try std.testing.expectEqual(@backingInt(ZrtStatus.not_found), zrt_fs_list_dir(missing.ptr, missing.len, State.onEntry, null));
+
+    // Create temp directory structure with two files and one subdirectory
+    var tmp_buf: [512]u8 = undefined;
+    var tmp_len: usize = 0;
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_dirs_temp(&tmp_buf, tmp_buf.len, &tmp_len));
+    const tmp = tmp_buf[0..tmp_len];
+
+    var root_buf: [600]u8 = undefined;
+    const root_dir = try std.fmt.bufPrint(&root_buf, "{s}/zrt_cabi_listdir_{d}", .{ tmp, zrt_process_pid() });
+    var sub_buf: [640]u8 = undefined;
+    const sub_dir = try std.fmt.bufPrint(&sub_buf, "{s}/subdir", .{root_dir});
+    var file_a_buf: [640]u8 = undefined;
+    const file_a = try std.fmt.bufPrint(&file_a_buf, "{s}/alpha.txt", .{root_dir});
+    var file_b_buf: [640]u8 = undefined;
+    const file_b = try std.fmt.bufPrint(&file_b_buf, "{s}/beta.txt", .{root_dir});
+
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_fs_create_dir_all(sub_dir.ptr, sub_dir.len));
+    defer {
+        _ = zrt_fs_unlink(file_a.ptr, file_a.len);
+        _ = zrt_fs_unlink(file_b.ptr, file_b.len);
+        if (builtin.os.tag == .linux) {
+            var zsub: [641]u8 = undefined;
+            @memcpy(zsub[0..sub_dir.len], sub_dir);
+            zsub[sub_dir.len] = 0;
+            _ = std.os.linux.unlinkat(std.os.linux.AT.FDCWD, zsub[0..sub_dir.len :0].ptr, std.os.linux.AT.REMOVEDIR);
+            var zroot: [601]u8 = undefined;
+            @memcpy(zroot[0..root_dir.len], root_dir);
+            zroot[root_dir.len] = 0;
+            _ = std.os.linux.unlinkat(std.os.linux.AT.FDCWD, zroot[0..root_dir.len :0].ptr, std.os.linux.AT.REMOVEDIR);
+        }
+    }
+
+    var wf: ?*ZrtFile = null;
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_fs_open_write_create(file_a.ptr, file_a.len, 0o600, &wf));
+    zrt_fs_close(wf);
+    wf = null;
+    try std.testing.expectEqual(@backingInt(ZrtStatus.ok), zrt_fs_open_write_create(file_b.ptr, file_b.len, 0o600, &wf));
+    zrt_fs_close(wf);
+
+    // Non-directory path returns invalid_arg (NotDir)
+    var st_nd: State = .{};
+    try std.testing.expectEqual(
+        @backingInt(ZrtStatus.invalid_arg),
+        zrt_fs_list_dir(file_a.ptr, file_a.len, State.onEntry, @ptrCast(&st_nd)),
+    );
+
+    // Full listing
+    var st_full: State = .{};
+    try std.testing.expectEqual(
+        @backingInt(ZrtStatus.ok),
+        zrt_fs_list_dir(root_dir.ptr, root_dir.len, State.onEntry, @ptrCast(&st_full)),
+    );
+    try std.testing.expect(!st_full.seen_dot);
+    try std.testing.expect(st_full.seen_file_a);
+    try std.testing.expect(st_full.seen_file_b);
+    try std.testing.expect(st_full.seen_subdir);
+    try std.testing.expectEqual(@as(usize, 3), st_full.count);
+
+    // Early stop after 1 entry
+    var st_early: State = .{ .stop_after = 1 };
+    try std.testing.expectEqual(
+        @backingInt(ZrtStatus.ok),
+        zrt_fs_list_dir(root_dir.ptr, root_dir.len, State.onEntry, @ptrCast(&st_early)),
+    );
+    try std.testing.expectEqual(@as(usize, 1), st_early.count);
 }

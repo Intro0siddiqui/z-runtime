@@ -43,6 +43,11 @@ pub const DirEntry = struct {
     kind: DirEntryKind,
 };
 
+/// Callback signature for allocation-free `fs.listDir`.
+/// `name` is valid only for the duration of the callback call.
+/// Return `false` to stop iteration early.
+pub const DirEntryCallback = *const fn (ctx: ?*anyopaque, name: []const u8, is_dir: bool, is_symlink: bool) bool;
+
 /// Log severity levels for `log`.
 pub const LogLevel = enum(u8) {
     debug = 0,

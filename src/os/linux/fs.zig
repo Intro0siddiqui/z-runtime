@@ -426,3 +426,74 @@ pub fn readDir(allocator: std.mem.Allocator, path: []const u8) (Error || std.mem
 
     return entries.toOwnedSlice(allocator);
 }
+
+/// Allocation-free callback-based directory iteration using `getdents64`.
+/// Skips `.` and `..`. Stops early without error if `cb` returns `false`.
+pub fn listDir(path: []const u8, cb: types.DirEntryCallback, ctx: ?*anyopaque) Error!void {
+    const zpath = try toZPath(path);
+    const flags: linux.O = .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+        .CLOEXEC = true,
+    };
+    const fd: i32 = blk: {
+        while (true) {
+            const rc = linux.openat(linux.AT.FDCWD, zpath.sliceZ().ptr, flags, 0);
+            switch (linux.errno(rc)) {
+                .SUCCESS => break :blk @intCast(rc),
+                .INTR => continue,
+                else => |e| return mapErrno(e),
+            }
+        }
+    };
+    defer _ = linux.close(fd);
+
+    var entry_buf: [4096]u8 align(@alignOf(linux.dirent64)) = undefined;
+    while (true) {
+        const rc = linux.getdents64(fd, &entry_buf, entry_buf.len);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) break;
+                var pos: usize = 0;
+                while (pos < rc) {
+                    const ent: *align(1) const linux.dirent64 = @ptrCast(&entry_buf[pos]);
+                    const reclen: usize = ent.reclen;
+                    if (reclen == 0 or pos + reclen > rc) break;
+
+                    const name_offset = @offsetOf(linux.dirent64, "name");
+                    const raw_name = entry_buf[pos + name_offset .. pos + reclen];
+                    const name = std.mem.sliceTo(raw_name, 0);
+
+                    if (!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) {
+                        var is_dir: bool = false;
+                        var is_symlink: bool = false;
+                        switch (ent.type) {
+                            linux.DT.DIR => is_dir = true,
+                            linux.DT.LNK => is_symlink = true,
+                            linux.DT.UNKNOWN => {
+                                var stx: linux.Statx = std.mem.zeroes(linux.Statx);
+                                const src = linux.statx(
+                                    fd,
+                                    @ptrCast(raw_name.ptr),
+                                    linux.AT.SYMLINK_NOFOLLOW,
+                                    linux.STATX.BASIC_STATS,
+                                    &stx,
+                                );
+                                if (linux.errno(src) == .SUCCESS) {
+                                    const file_type = stx.mode & linux.S.IFMT;
+                                    is_dir = file_type == linux.S.IFDIR;
+                                    is_symlink = file_type == linux.S.IFLNK;
+                                }
+                            },
+                            else => {},
+                        }
+                        if (!cb(ctx, name, is_dir, is_symlink)) return;
+                    }
+                    pos += reclen;
+                }
+            },
+            .INTR => continue,
+            else => |e| return mapErrno(e),
+        }
+    }
+}
