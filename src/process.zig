@@ -21,6 +21,8 @@ comptime {
         "writeStderr",
         "pollReadPipe",
         "pollChildExitPipe",
+        "spawnDetached",
+        "openUri",
     });
     safety.verifyModule("process", @This());
 }
@@ -61,4 +63,47 @@ pub fn pollReadPipe(raw_handle: i64, buf: []u8, timeout_ms: i32) !types.PipePoll
 /// when pending, `error.EndOfStream` on EOF/short read, or the decoded `ExitStatus`.
 pub fn pollChildExitPipe(raw_handle: i64, timeout_ms: i32) !?types.ExitStatus {
     return os_impl.pollChildExitPipe(raw_handle, timeout_ms);
+}
+
+/// Validates a URI for `openUri`: non-empty and free of ASCII control bytes
+/// (`< 0x20`, including NUL) and DEL (`0x7f`).
+pub fn validateUri(uri: []const u8) error{InvalidUri}!void {
+    if (uri.len == 0) return error.InvalidUri;
+    for (uri) |b| {
+        if (b < 0x20 or b == 0x7f) return error.InvalidUri;
+    }
+}
+
+/// Spawns `argv` detached from the caller's session and stdio without leaving
+/// zombie processes behind.
+pub fn spawnDetached(argv: []const [:0]const u8) !void {
+    return os_impl.spawnDetached(argv);
+}
+
+/// Opens `uri` with the operating system's default handler (detached).
+/// Rejects empty URIs and URIs containing ASCII control bytes (`< 0x20` or `0x7f`).
+pub fn openUri(uri: []const u8) !void {
+    try validateUri(uri);
+    return os_impl.openUri(uri);
+}
+
+test "process: openUri rejects empty and control-byte URIs" {
+    const std = @import("std");
+    try std.testing.expectError(error.InvalidUri, openUri(""));
+    try std.testing.expectError(error.InvalidUri, openUri("https://example.com\x00"));
+    try std.testing.expectError(error.InvalidUri, openUri("https://example.com\n"));
+    try std.testing.expectError(error.InvalidUri, openUri("https://example.com\r\n"));
+    try std.testing.expectError(error.InvalidUri, openUri("https://example.com\t"));
+    try std.testing.expectError(error.InvalidUri, openUri("\x1fhttps://example.com"));
+    try std.testing.expectError(error.InvalidUri, openUri("https://example.com\x7f"));
+
+    try validateUri("https://example.com/path?a=1&b=2#frag");
+    try validateUri("mailto:user@example.com");
+}
+
+test "process: spawnDetached rejects empty argv" {
+    const std = @import("std");
+    const empty: []const [:0]const u8 = &.{};
+    try std.testing.expectError(error.InvalidArgument, spawnDetached(empty));
+    try std.testing.expectError(error.InvalidArgument, spawnDetached(&.{""}));
 }

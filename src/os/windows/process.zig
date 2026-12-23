@@ -45,8 +45,21 @@ extern "kernel32" fn GetEnvironmentVariableW(
     nSize: u32,
 ) callconv(.winapi) u32;
 
+const SW_SHOWNORMAL: c_int = 1;
+
+extern "shell32" fn ShellExecuteA(
+    hwnd: ?windows.HANDLE,
+    lpOperation: ?[*:0]const u8,
+    lpFile: [*:0]const u8,
+    lpParameters: ?[*:0]const u8,
+    lpDirectory: ?[*:0]const u8,
+    nShowCmd: c_int,
+) callconv(.winapi) ?*anyopaque;
+
 pub const Error = error{
     InvalidArgument,
+    InvalidUri,
+    UriTooLong,
     InvalidStdHandle,
     BadFileDescriptor,
     WriteFailed,
@@ -54,6 +67,8 @@ pub const Error = error{
     InputOutput,
     EndOfStream,
     TimedOut,
+    OpenFailed,
+    Unsupported,
 };
 
 fn decodeWindowsHandle(raw_handle: i64) Error!windows.HANDLE {
@@ -212,4 +227,30 @@ pub fn pollChildExitPipe(raw_handle: i64, timeout_ms: i32) Error!?types.ExitStat
 
     const exit_code: u32 = @bitCast(raw_bytes);
     return types.ExitStatus.decodeWindowsExitCode(exit_code);
+}
+
+const max_uri_len: usize = 4096;
+
+/// Detached arbitrary-argv spawning is not yet implemented on Windows.
+pub fn spawnDetached(argv: []const [:0]const u8) Error!void {
+    if (argv.len == 0 or argv[0].len == 0) return error.InvalidArgument;
+    return error.Unsupported;
+}
+
+/// Opens `uri` with the Windows shell via `ShellExecuteA`.
+pub fn openUri(uri: []const u8) Error!void {
+    if (uri.len == 0) return error.InvalidUri;
+    for (uri) |b| {
+        if (b < 0x20 or b == 0x7f) return error.InvalidUri;
+    }
+    if (uri.len > max_uri_len) return error.UriTooLong;
+
+    var uri_buf: [max_uri_len + 1]u8 = undefined;
+    @memcpy(uri_buf[0..uri.len], uri);
+    uri_buf[uri.len] = 0;
+    const uri_z: [:0]const u8 = uri_buf[0..uri.len :0];
+
+    const res = ShellExecuteA(null, "open", uri_z.ptr, null, null, SW_SHOWNORMAL);
+    const code: usize = if (res) |p| @intFromPtr(p) else 0;
+    if (code <= 32) return error.OpenFailed;
 }

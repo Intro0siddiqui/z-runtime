@@ -23,6 +23,7 @@ pub const mem = @import("mem.zig");
 pub const input = @import("input.zig");
 pub const font_cache = @import("font_cache.zig");
 pub const dialog = @import("dialog.zig");
+pub const clipboard = @import("clipboard.zig");
 
 // Convenience re-exports.
 pub const Loop = loop.Loop;
@@ -67,6 +68,7 @@ comptime {
     safety.verifyModule("input", input);
     safety.verifyModule("font_cache", font_cache);
     safety.verifyModule("dialog", dialog);
+    safety.verifyModule("clipboard", clipboard);
     safety.assertPod(EventMask);
     safety.assertFfiSize(EventMask, 4);
     safety.assertPod(ReadyEvent);
@@ -91,4 +93,5 @@ test {
     _ = input;
     _ = font_cache;
     _ = dialog;
+    _ = clipboard;
 }

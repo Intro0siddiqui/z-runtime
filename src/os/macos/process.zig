@@ -11,11 +11,16 @@ const darwin_pthread = if (builtin.os.tag.isDarwin()) struct {
 
 pub const Error = error{
     InvalidArgument,
+    InvalidUri,
+    UriTooLong,
     BadFileDescriptor,
     WriteFailed,
     InputOutput,
     EndOfStream,
     TimedOut,
+    ForkFailed,
+    ExecFailed,
+    OpenFailed,
     Unexpected,
 };
 
@@ -50,7 +55,7 @@ fn writeFdAll(fd: i32, bytes: []const u8) Error!void {
             continue;
         }
         if (rc == 0) return error.WriteFailed;
-        if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+        if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
         return error.WriteFailed;
     }
 }
@@ -98,9 +103,9 @@ pub fn pollReadPipe(raw_handle: i64, buf: []u8, timeout_ms: i32) Error!types.Pip
         if (rc == 0) return .{ .state = .pending, .bytes_read = 0 };
         if (rc > 0) break;
         const err_no = std.c._errno().*;
-        if (err_no == @intFromEnum(std.c.E.INTR)) continue;
-        if (err_no == @intFromEnum(std.c.E.BADF)) return error.BadFileDescriptor;
-        if (err_no == @intFromEnum(std.c.E.INVAL)) return error.InvalidArgument;
+        if (err_no == @backingInt(std.c.E.INTR)) continue;
+        if (err_no == @backingInt(std.c.E.BADF)) return error.BadFileDescriptor;
+        if (err_no == @backingInt(std.c.E.INVAL)) return error.InvalidArgument;
         return error.Unexpected;
     }
 
@@ -115,13 +120,13 @@ pub fn pollReadPipe(raw_handle: i64, buf: []u8, timeout_ms: i32) Error!types.Pip
             if (n > 0) return .{ .state = .ready, .bytes_read = @intCast(n) };
             if (n == 0) return .{ .state = .eof, .bytes_read = 0 };
             const err_no = std.c._errno().*;
-            if (err_no == @intFromEnum(std.c.E.INTR)) continue;
-            if (err_no == @intFromEnum(std.c.E.AGAIN)) {
+            if (err_no == @backingInt(std.c.E.INTR)) continue;
+            if (err_no == @backingInt(std.c.E.AGAIN)) {
                 if ((revents & std.c.POLL.HUP) != 0) return .{ .state = .eof, .bytes_read = 0 };
                 return .{ .state = .pending, .bytes_read = 0 };
             }
-            if (err_no == @intFromEnum(std.c.E.BADF)) return error.BadFileDescriptor;
-            if (err_no == @intFromEnum(std.c.E.IO)) return error.InputOutput;
+            if (err_no == @backingInt(std.c.E.BADF)) return error.BadFileDescriptor;
+            if (err_no == @backingInt(std.c.E.IO)) return error.InputOutput;
             return error.Unexpected;
         }
     }
@@ -167,4 +172,82 @@ pub fn pollChildExitPipe(raw_handle: i64, timeout_ms: i32) Error!?types.ExitStat
 
     const wstatus: i32 = @bitCast(raw_bytes);
     return types.ExitStatus.decodePosixWaitStatus(wstatus);
+}
+
+const max_detached_argv: usize = 64;
+const max_uri_len: usize = 4096;
+
+extern "c" fn fork() i32;
+extern "c" fn setsid() i32;
+extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+extern "c" fn waitpid(child_pid: i32, status: ?*c_int, options: c_int) i32;
+extern "c" fn _exit(status: c_int) noreturn;
+extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+extern "c" fn dup2(old_fd: c_int, new_fd: c_int) c_int;
+extern "c" fn close(fd: c_int) c_int;
+
+const c_o_rdwr: c_int = 2;
+
+fn redirectStdioToDevNull() void {
+    const devnull = open("/dev/null", c_o_rdwr);
+    if (devnull < 0) return;
+    _ = dup2(devnull, 0);
+    _ = dup2(devnull, 1);
+    _ = dup2(devnull, 2);
+    if (devnull > 2) _ = close(devnull);
+}
+
+/// Spawns `argv` detached via double-fork + `setsid` + `execvp`.
+/// Reaps the intermediate child immediately with `waitpid` so zero zombies remain.
+pub fn spawnDetached(argv: []const [:0]const u8) Error!void {
+    if (argv.len == 0 or argv.len > max_detached_argv) return error.InvalidArgument;
+    if (argv[0].len == 0) return error.InvalidArgument;
+
+    var c_argv: [max_detached_argv + 1]?[*:0]const u8 = @splat(null);
+    for (argv, 0..) |arg, i| {
+        c_argv[i] = arg.ptr;
+    }
+
+    const first_pid = fork();
+    if (first_pid < 0) return error.ForkFailed;
+
+    if (first_pid == 0) {
+        _ = setsid();
+        const second_pid = fork();
+        if (second_pid < 0) _exit(126);
+        if (second_pid > 0) _exit(0);
+
+        redirectStdioToDevNull();
+        _ = execvp(c_argv[0].?, @ptrCast(&c_argv));
+        _exit(127);
+    }
+
+    var status: c_int = 0;
+    while (true) {
+        const waited = waitpid(first_pid, &status, 0);
+        if (waited >= 0) break;
+        if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+        return error.Unexpected;
+    }
+
+    const decoded = types.ExitStatus.decodePosixWaitStatus(@as(i32, status));
+    if (decoded.kind != .exited or decoded.code != 0) {
+        return error.ForkFailed;
+    }
+}
+
+/// Opens `uri` detached via macOS `open`.
+pub fn openUri(uri: []const u8) Error!void {
+    if (uri.len == 0) return error.InvalidUri;
+    for (uri) |b| {
+        if (b < 0x20 or b == 0x7f) return error.InvalidUri;
+    }
+    if (uri.len > max_uri_len) return error.UriTooLong;
+
+    var uri_buf: [max_uri_len + 1]u8 = undefined;
+    @memcpy(uri_buf[0..uri.len], uri);
+    uri_buf[uri.len] = 0;
+    const uri_z: [:0]const u8 = uri_buf[0..uri.len :0];
+
+    return spawnDetached(&.{ "open", uri_z });
 }
