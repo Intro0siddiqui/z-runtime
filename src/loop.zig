@@ -22,6 +22,7 @@ pub const Loop = struct {
     allocator: std.mem.Allocator,
     backend: ActiveBackend,
     timers: timer.TimerQueue,
+    polling: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn init(allocator: std.mem.Allocator) !Loop {
         return .{
@@ -60,7 +61,13 @@ pub const Loop = struct {
         callback: TimerCallback,
         userdata: ?*anyopaque,
     ) !TimerId {
-        return self.timers.schedule(clock.nowNs(), delay_ns, interval_ns, callback, userdata);
+        const res = try self.timers.scheduleWithEarliest(clock.nowNs(), delay_ns, interval_ns, callback, userdata);
+        if (res.became_earliest and self.polling.load(.seq_cst)) {
+            if (!self.wake()) {
+                std.log.warn("z-runtime: Loop.addTimer failed to wake event loop", .{});
+            }
+        }
+        return res.id;
     }
 
     pub fn cancelTimer(self: *Loop, id: TimerId) bool {
@@ -71,6 +78,8 @@ pub const Loop = struct {
     /// (`< 0` = wait indefinitely, `0` = non-blocking), fires any due timers,
     /// and returns the number of ready FD events written to `out_events`.
     pub fn poll(self: *Loop, out_events: []ReadyEvent, max_timeout_ms: i32) !usize {
+        self.polling.store(true, .seq_cst);
+        defer self.polling.store(false, .seq_cst);
         const now_before = clock.nowNs();
         const effective_timeout_ms = self.timers.computeTimeoutMs(now_before, max_timeout_ms);
         const ready = try self.backend.wait(out_events, effective_timeout_ms);
@@ -140,4 +149,46 @@ test "Loop timer fires inside poll" {
     var events: [4]ReadyEvent = undefined;
     _ = try loop.poll(&events, 200);
     try std.testing.expect(st.fired);
+}
+
+test "Loop.addTimer wakes blocked poll thread early" {
+    var loop = try Loop.init(std.testing.allocator);
+    defer loop.deinit();
+
+    const State = struct {
+        loop: *Loop,
+        fired: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    };
+    var st = State{ .loop = &loop };
+
+    const cb = struct {
+        fn onTimer(_: TimerId, ud: ?*anyopaque) callconv(.c) void {
+            const s: *State = @ptrCast(@alignCast(ud.?));
+            s.fired.store(true, .release);
+        }
+    }.onTimer;
+
+    const Worker = struct {
+        fn run(s: *State) void {
+            clock.sleepNs(10 * std.time.ns_per_ms);
+            _ = s.loop.addTimer(0, 0, &cb, s) catch return;
+        }
+    };
+
+    const t0 = clock.nowNs();
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&st});
+    var events: [4]ReadyEvent = undefined;
+    const n = try loop.poll(&events, 2_000);
+    thread.join();
+    const elapsed_ms = (clock.nowNs() - t0) / std.time.ns_per_ms;
+
+    try std.testing.expectEqual(@as(usize, 0), n);
+    try std.testing.expect(elapsed_ms < 500);
+
+    // If the wake landed just before the timer deadline was observed, one more
+    // short poll guarantees the timer fires.
+    if (!st.fired.load(.acquire)) {
+        _ = try loop.poll(&events, 50);
+    }
+    try std.testing.expect(st.fired.load(.acquire));
 }

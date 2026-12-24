@@ -20,11 +20,13 @@ fn compareTimer(_: void, a: TimerEntry, b: TimerEntry) std.math.Order {
 }
 
 /// Min-heap timer queue supporting one-shot and repeating timers with O(1)
-/// next-deadline queries and safe cancellation (including from inside callbacks).
+/// next-deadline queries and thread-safe scheduling/cancellation (including
+/// re-entrant calls from inside timer callbacks).
 pub const TimerQueue = struct {
     allocator: std.mem.Allocator,
     heap: std.PriorityQueue(TimerEntry, void, compareTimer),
     next_id: TimerId = 1,
+    mutex: std.atomic.Mutex = .unlocked,
 
     pub fn init(allocator: std.mem.Allocator) TimerQueue {
         return .{
@@ -37,14 +39,41 @@ pub const TimerQueue = struct {
         self.heap.deinit(self.allocator);
     }
 
-    pub fn schedule(
+    fn lock(self: *TimerQueue) void {
+        while (!self.mutex.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlock(self: *TimerQueue) void {
+        self.mutex.unlock();
+    }
+
+    pub const ScheduleResult = struct {
+        id: TimerId,
+        became_earliest: bool,
+    };
+
+    pub fn scheduleWithEarliest(
         self: *TimerQueue,
         now_ns: u64,
         delay_ns: u64,
         interval_ns: u64,
         callback: TimerCallback,
         userdata: ?*anyopaque,
-    ) !TimerId {
+    ) !ScheduleResult {
+        self.lock();
+        defer self.unlock();
+
+        while (self.heap.peek()) |top| {
+            if (top.cancelled) {
+                _ = self.heap.pop();
+                continue;
+            }
+            break;
+        }
+        const prev_earliest: ?u64 = if (self.heap.peek()) |top| top.deadline_ns else null;
+
         const id = self.next_id;
         self.next_id += 1;
         const deadline = now_ns +| delay_ns;
@@ -56,12 +85,28 @@ pub const TimerQueue = struct {
             .userdata = userdata,
             .cancelled = false,
         });
-        return id;
+        const became_earliest = prev_earliest == null or deadline < prev_earliest.?;
+        return .{ .id = id, .became_earliest = became_earliest };
+    }
+
+    pub fn schedule(
+        self: *TimerQueue,
+        now_ns: u64,
+        delay_ns: u64,
+        interval_ns: u64,
+        callback: TimerCallback,
+        userdata: ?*anyopaque,
+    ) !TimerId {
+        const res = try self.scheduleWithEarliest(now_ns, delay_ns, interval_ns, callback, userdata);
+        return res.id;
     }
 
     /// Marks the timer with `id` cancelled. Returns true if found and active.
     pub fn cancel(self: *TimerQueue, id: TimerId) bool {
         if (id == 0) return false;
+        self.lock();
+        defer self.unlock();
+
         var found = false;
         for (self.heap.items) |*item| {
             if (item.id == id and !item.cancelled) {
@@ -76,6 +121,9 @@ pub const TimerQueue = struct {
     /// Discards cancelled entries at the top of the heap and returns the
     /// earliest active deadline, or null if no active timers exist.
     pub fn nextDeadlineNs(self: *TimerQueue) ?u64 {
+        self.lock();
+        defer self.unlock();
+
         while (self.heap.peek()) |top| {
             if (top.cancelled) {
                 _ = self.heap.pop();
@@ -103,41 +151,44 @@ pub const TimerQueue = struct {
     }
 
     /// Fires all timers whose deadline is `<= now_ns`. Repeating timers are
-    /// rescheduled for `now_ns +| interval_ns`. Returns number of callbacks fired.
+    /// rescheduled for `now_ns +| interval_ns`. Releases the internal mutex
+    /// before invoking each callback so callbacks may re-entrantly call
+    /// `schedule`, `cancel`, or `nextDeadlineNs` without deadlocking.
+    /// Returns number of callbacks fired.
     pub fn fireDue(self: *TimerQueue, now_ns: u64) usize {
         var fired: usize = 0;
-        // Cap reschedules per tick by collecting due entries first so a 0-interval
-        // or slow callback cannot starve the caller in an infinite loop.
-        var due_buf: [64]TimerEntry = undefined;
-        while (true) {
-            var batch_len: usize = 0;
-            while (batch_len < due_buf.len) {
-                const top = self.heap.peek() orelse break;
+        // Cap fires per tick so a callback that repeatedly schedules 0-delay
+        // timers cannot starve the caller in an infinite loop.
+        const max_fires_per_tick: usize = 1024;
+        while (fired < max_fires_per_tick) {
+            self.lock();
+            var next_entry: ?TimerEntry = null;
+            while (self.heap.peek()) |top| {
                 if (top.cancelled) {
                     _ = self.heap.pop();
                     continue;
                 }
                 if (top.deadline_ns > now_ns) break;
-                due_buf[batch_len] = self.heap.pop().?;
-                batch_len += 1;
+                next_entry = self.heap.pop().?;
+                break;
             }
-            if (batch_len == 0) break;
+            self.unlock();
 
-            for (due_buf[0..batch_len]) |entry| {
-                entry.callback(entry.id, entry.userdata);
-                fired += 1;
-                if (entry.interval_ns > 0) {
-                    self.heap.push(self.allocator, .{
-                        .id = entry.id,
-                        .deadline_ns = now_ns +| entry.interval_ns,
-                        .interval_ns = entry.interval_ns,
-                        .callback = entry.callback,
-                        .userdata = entry.userdata,
-                        .cancelled = false,
-                    }) catch {};
-                }
+            const entry = next_entry orelse break;
+            entry.callback(entry.id, entry.userdata);
+            fired += 1;
+            if (entry.interval_ns > 0) {
+                self.lock();
+                self.heap.push(self.allocator, .{
+                    .id = entry.id,
+                    .deadline_ns = now_ns +| entry.interval_ns,
+                    .interval_ns = entry.interval_ns,
+                    .callback = entry.callback,
+                    .userdata = entry.userdata,
+                    .cancelled = false,
+                }) catch {};
+                self.unlock();
             }
-            if (batch_len < due_buf.len) break;
         }
         return fired;
     }
@@ -181,4 +232,114 @@ test "TimerQueue ordering, cancellation, and repeating" {
     // At t=1600, id1 was cancelled so only id3 fires again.
     try std.testing.expectEqual(@as(usize, 1), tq.fireDue(1600));
     try std.testing.expectEqual(@as(usize, 3), counter.hits);
+}
+
+test "TimerQueue cross-thread schedule and cancel concurrency" {
+    var tq = TimerQueue.init(std.testing.allocator);
+    defer tq.deinit();
+
+    var counter = TestCounter{};
+    const WorkerCtx = struct {
+        queue: *TimerQueue,
+        counter: *TestCounter,
+        base_ns: u64,
+        cancelled_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    };
+    var wctx = WorkerCtx{
+        .queue = &tq,
+        .counter = &counter,
+        .base_ns = 1_000_000,
+    };
+
+    const Worker = struct {
+        fn run(ctx: *WorkerCtx, worker_idx: usize) void {
+            var i: usize = 0;
+            while (i < 128) : (i += 1) {
+                const delay = @as(u64, @intCast((worker_idx + i) % 10 + 1)) * 100;
+                const id = ctx.queue.schedule(ctx.base_ns, delay, 0, &testTimerCb, ctx.counter) catch return;
+                if (i % 2 == 0) {
+                    if (ctx.queue.cancel(id)) {
+                        _ = ctx.cancelled_count.fetchAdd(1, .monotonic);
+                    }
+                }
+                _ = ctx.queue.nextDeadlineNs();
+            }
+        }
+    };
+
+    const num_threads = 4;
+    var threads: [num_threads]std.Thread = undefined;
+    for (&threads, 0..) |*t, idx| {
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{ &wctx, idx });
+    }
+    for (&threads) |*t| {
+        t.join();
+    }
+
+    const expected_cancelled = num_threads * 64;
+    try std.testing.expectEqual(expected_cancelled, wctx.cancelled_count.load(.monotonic));
+
+    const fired = tq.fireDue(wctx.base_ns + 10_000);
+    const expected_fired = num_threads * 64;
+    try std.testing.expectEqual(expected_fired, fired);
+    try std.testing.expectEqual(expected_fired, counter.hits);
+    try std.testing.expectEqual(@as(?u64, null), tq.nextDeadlineNs());
+}
+
+test "TimerQueue re-entrant schedule and cancel inside callback" {
+    var tq = TimerQueue.init(std.testing.allocator);
+    defer tq.deinit();
+
+    const ReentrantCtx = struct {
+        queue: *TimerQueue,
+        victim_id: TimerId = 0,
+        child_id: TimerId = 0,
+        first_fired: bool = false,
+        victim_fired: bool = false,
+        child_fired: bool = false,
+        cancelled_victim: bool = false,
+    };
+
+    const childCb = struct {
+        fn onTimer(_: TimerId, ud: ?*anyopaque) callconv(.c) void {
+            const ctx: *ReentrantCtx = @ptrCast(@alignCast(ud.?));
+            ctx.child_fired = true;
+        }
+    }.onTimer;
+
+    const victimCb = struct {
+        fn onTimer(_: TimerId, ud: ?*anyopaque) callconv(.c) void {
+            const ctx: *ReentrantCtx = @ptrCast(@alignCast(ud.?));
+            ctx.victim_fired = true;
+        }
+    }.onTimer;
+
+    const firstCb = struct {
+        fn onTimer(_: TimerId, ud: ?*anyopaque) callconv(.c) void {
+            const ctx: *ReentrantCtx = @ptrCast(@alignCast(ud.?));
+            ctx.first_fired = true;
+            // Re-entrantly cancel another timer due in the same tick.
+            ctx.cancelled_victim = ctx.queue.cancel(ctx.victim_id);
+            // Re-entrantly schedule a new future timer.
+            ctx.child_id = ctx.queue.schedule(1000, 500, 0, &childCb, ctx) catch 0;
+        }
+    }.onTimer;
+
+    var ctx = ReentrantCtx{ .queue = &tq };
+    _ = try tq.schedule(1000, 100, 0, &firstCb, &ctx);
+    ctx.victim_id = try tq.schedule(1000, 100, 0, &victimCb, &ctx);
+
+    // At t=1200, first fires, cancels victim (so victim does NOT fire), and adds child at t=1500.
+    try std.testing.expectEqual(@as(usize, 1), tq.fireDue(1200));
+    try std.testing.expect(ctx.first_fired);
+    try std.testing.expect(ctx.cancelled_victim);
+    try std.testing.expect(!ctx.victim_fired);
+    try std.testing.expect(ctx.child_id != 0);
+    try std.testing.expect(!ctx.child_fired);
+    try std.testing.expectEqual(@as(?u64, 1500), tq.nextDeadlineNs());
+
+    // At t=1500, child fires.
+    try std.testing.expectEqual(@as(usize, 1), tq.fireDue(1500));
+    try std.testing.expect(ctx.child_fired);
+    try std.testing.expectEqual(@as(?u64, null), tq.nextDeadlineNs());
 }
