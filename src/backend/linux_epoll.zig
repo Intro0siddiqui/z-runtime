@@ -70,9 +70,19 @@ pub const Backend = struct {
 
     pub fn wake(self: *const Backend) bool {
         var val: u64 = 1;
-        const rc = linux.write(self.wake_fd, std.mem.asBytes(&val).ptr, @sizeOf(u64));
-        const err = linux.errno(rc);
-        return err == .SUCCESS or err == .AGAIN;
+        while (true) {
+            const rc = linux.write(self.wake_fd, std.mem.asBytes(&val).ptr, @sizeOf(u64));
+            const err = linux.errno(rc);
+            if (err == .SUCCESS or err == .AGAIN) return true;
+            if (err == .INTR) continue;
+            const Log = struct {
+                var logged: std.atomic.Value(bool) = .init(false);
+            };
+            if (!Log.logged.swap(true, .monotonic)) {
+                std.debug.print("[z-runtime] linux_epoll.wake failed: wake_fd={d} errno={s}\n", .{ self.wake_fd, @tagName(err) });
+            }
+            return false;
+        }
     }
 
     fn maskToEpoll(mask: EventMask) u32 {
